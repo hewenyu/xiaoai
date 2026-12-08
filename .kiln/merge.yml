@@ -1,0 +1,7 @@
+method: squash
+required:
+  - ci/governance
+  - ci/test
+  - ci/build
+  - ai-review
+auto: true

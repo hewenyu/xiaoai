@@ -1,0 +1,5 @@
+{
+  "no-dataplane-disk-or-db": {},
+  "no-raw-constant-time-compare": {},
+  "no-sqlite-foreign-keys": {}
+}

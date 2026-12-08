@@ -34,7 +34,7 @@ go test -v -race ./... 2>&1 | grep -E -- '--- SKIP'    # 预期没有输出
 
 **数据面零磁盘、零数据库 I/O。**
 
-- `internal/proxy`、`internal/router` 的请求路径只读内存快照。规则 `no-dataplane-disk-or-db` 只匹配直接导入和 `os.` 前缀的调用，下面这些要人工看：点导入和别名导入；经第三个包间接调用 `internal/store`；`io/ioutil`、`os.Stat`、`os.Remove`、`log` 写文件；`net/http` 之外的阻塞调用。
+- `internal/proxy`、`internal/router` 的请求路径只读内存快照。规则 `no-dataplane-disk-or-db` 只匹配带引号的导入路径和它列出的 `os` 函数，下面这些要人工看：经第三个包间接调用 `internal/store`；`io/ioutil`、`os.Readlink`、`os.Chtimes`、`log` 写文件；`net/http` 之外的阻塞调用。
 - 快照经 `atomic.Pointer` 读取；新增的 `sync.Mutex`、`sync.RWMutex` 是否会让请求在重编译时排队。
 
 **超红线立即 `503`，不原价回退。** 逐条确认：

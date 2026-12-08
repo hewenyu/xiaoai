@@ -100,6 +100,40 @@ func TestWasmIsServedAsApplicationWasm(t *testing.T) {
 	}
 }
 
+func TestHeadReturnsHeadersWithoutBody(t *testing.T) {
+	overrideHostWasmType(t, "application/octet-stream")
+	h := HandlerFS(virtualAdmin())
+
+	for _, tc := range []struct {
+		target      string
+		status      int
+		location    string
+		csp         string
+		contentType string
+	}{
+		{target: "/admin", status: http.StatusTemporaryRedirect, location: "/admin/"},
+		{target: "/admin/", status: http.StatusOK, csp: wantCSP, contentType: "text/html"},
+		{target: "/admin/app.wasm", status: http.StatusOK, csp: wantCSP, contentType: "application/wasm"},
+	} {
+		res, body := serve(t, h, http.MethodHead, tc.target)
+		if res.StatusCode != tc.status {
+			t.Errorf("HEAD %s 状态码 = %d，期望 %d", tc.target, res.StatusCode, tc.status)
+		}
+		if got := res.Header.Get("Location"); got != tc.location {
+			t.Errorf("HEAD %s Location = %q，期望 %q", tc.target, got, tc.location)
+		}
+		if got := res.Header.Get("Content-Security-Policy"); got != tc.csp {
+			t.Errorf("HEAD %s Content-Security-Policy = %q，期望 %q", tc.target, got, tc.csp)
+		}
+		if got := res.Header.Get("Content-Type"); !strings.HasPrefix(got, tc.contentType) {
+			t.Errorf("HEAD %s Content-Type = %q，期望 %q", tc.target, got, tc.contentType)
+		}
+		if body != "" {
+			t.Errorf("HEAD %s 响应体 = %q，期望为空", tc.target, body)
+		}
+	}
+}
+
 func TestMissingFileReturns404(t *testing.T) {
 	h := HandlerFS(virtualAdmin())
 

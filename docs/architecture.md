@@ -71,9 +71,9 @@
 
 | 规则 | 扫描范围 | 禁止 |
 |---|---|---|
-| `no-sqlite-foreign-keys` | `internal/store/**` | `FOREIGN KEY`、`REFERENCES`（不区分大小写） |
-| `no-dataplane-disk-or-db` | `internal/proxy/**`、`internal/router/**`，不含 `*_test.go` | 导入 `internal/store`、`database/sql`、`modernc.org/sqlite`；调用以 `os.Open`、`os.Create`、`os.WriteFile`、`os.ReadFile`、`os.Mkdir` 开头的函数 |
-| `no-raw-constant-time-compare` | `cmd/**`、`internal/**`，不含 `internal/config/**` 和 `*_test.go` | `subtle.ConstantTimeCompare` |
+| `no-sqlite-foreign-keys` | `internal/store/**` | `FOREIGN KEY`、`REFERENCES`；把 `foreign_keys` 设为 `1`、`on`、`true`（`foreign_keys = 值` 和 `foreign_keys(值)` 两种写法）。整文件匹配，不区分大小写 |
+| `no-dataplane-disk-or-db` | `internal/proxy/**`、`internal/router/**`，不含 `*_test.go` | 用双引号或反引号导入 `internal/store`、`database/sql`、`modernc.org/sqlite` 或它们的子包；调用规则 `pattern` 列出的 `os` 文件系统函数（打开、创建、读写、目录、删除、改名、`Stat`、权限、链接、`DirFS`），按函数名前缀匹配 |
+| `no-raw-constant-time-compare` | `cmd/**`、`internal/**`，不含 `internal/config/**` 和 `*_test.go` | 导入 `crypto/subtle`（带不带别名都算）；标识符 `ConstantTimeCompare` |
 
 前两条规则带 `allowEmpty: true`：扫描范围内没有文件时不报错。采用这些门禁的原因见[决策记录](../.agents/notes/implemented/process/2026-12-08-dsh-osc-governance-and-kiln-ci.md)。
 

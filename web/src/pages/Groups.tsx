@@ -1,6 +1,6 @@
 import { signal, View } from "nsh";
 import type { Group } from "../api/types";
-import { allGroups, deleteGroup, loadGroups, saveGroup, setGroupEnabled } from "../store";
+import { allGroups, deleteGroup, groupRevision, loadGroups, saveGroup, setGroupEnabled } from "../store";
 import { Button } from "../ui/Button";
 import { Card } from "../ui/Card";
 import { confirmDestructive } from "../ui/confirm";
@@ -52,6 +52,7 @@ export function Groups() {
     editingAlias.set(next.alias);
     form.set(next);
     submitted.set(false);
+    saving.set(false);
     saveError.set(null);
     editorOpen.set(true);
   };
@@ -60,12 +61,16 @@ export function Groups() {
 
   const edit = async (id: number) => {
     const ticket = ++editTicket;
+    const revision = groupRevision(id);
     const latest = (await loadGroups())?.find((group) => group.id === id);
-    if (ticket === editTicket && latest) openEditor(id, formOf(latest, localZoneOffset()));
+    if (ticket === editTicket && groupRevision(id) === revision && latest) {
+      openEditor(id, formOf(latest, localZoneOffset()));
+    }
   };
 
   const setEditorOpen = (open: boolean) => {
     editTicket += 1;
+    saving.set(false);
     editorOpen.set(open);
   };
 
@@ -77,15 +82,16 @@ export function Groups() {
       saveError.set("有字段没填对，改好标红的字段再保存。");
       return;
     }
+    const ticket = editTicket;
     saving.set(true);
     saveError.set(null);
     try {
       const saved = await saveGroup(editingId(), payloadOfForm(form()));
-      if (saved) editorOpen.set(false);
+      if (saved && ticket === editTicket) editorOpen.set(false);
     } catch (error) {
-      saveError.set(`保存失败：${error instanceof Error ? error.message : String(error)}`);
+      if (ticket === editTicket) saveError.set(`保存失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      saving.set(false);
+      if (ticket === editTicket) saving.set(false);
     }
   };
 

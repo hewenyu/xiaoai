@@ -10,7 +10,7 @@ const TONES: Record<BadgeTone, { box: string; text: string }> = {
   danger: { box: "border-destructive/40 bg-destructive/10", text: "text-destructive" },
 };
 
-/** 一个短状态或分类。多数用 `neutral`；`primary` 只给升舱跳数（`Hop 1` 及以上），其余带色的只给健康、冷却、故障状态。 */
+/** 一个短状态或分类。多数用 `neutral`；`primary` 只标升舱跳数（`Hop 1` 及以上）；`success` 标可用和成功，`warning` 标冷却和非 `5xx` 的失败，`danger` 标 `5xx`。 */
 export function Badge(props: { label: string; tone?: BadgeTone; testID?: string }) {
   const tone = () => TONES[props.tone ?? "neutral"];
   return (

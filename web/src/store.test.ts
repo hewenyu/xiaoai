@@ -67,6 +67,11 @@ afterAll(() => {
 
 const aliases = () => allGroups().map((group) => group.alias);
 
+/** 等到 `backend` 收到第 `count` 个 `method path` 请求。 */
+async function untilCalled(method: string, path: string, count = 1) {
+  while (backend.callsTo(method, path).length < count) await new Promise((resolve) => setTimeout(resolve, 1));
+}
+
 describe("管理 API 地址", () => {
   test("挂在 /admin 下的 http(s) 页面取同源的 /admin/api", () => {
     expect(apiBaseFor("https://arbiter.example.com/admin/")).toBe("https://arbiter.example.com/admin/api");
@@ -221,5 +226,122 @@ describe("同一会话内的先后", () => {
 
     expect(livePools()?.pools).toHaveLength(1);
     expect(currentNotice()).toBeNull();
+  });
+
+  test("载入路由组途中删掉的路由组不被晚到的旧列表加回", async () => {
+    await signIn();
+    backend.delayNext("GET", "/groups", SLOW_MS, { status: 200, body: { groups: [...backend.groups] } });
+    const pending = loadGroups();
+    await deleteGroup(1);
+    await pending;
+    expect(allGroups()).toEqual([]);
+  });
+
+  test("删除在途时发起的载入晚于删除返回，旧列表不写回", async () => {
+    await signIn();
+    backend.delayNext("DELETE", "/groups/1", SLOW_MS / 2);
+    backend.delayNext("GET", "/groups", SLOW_MS, { status: 200, body: { groups: [...backend.groups] } });
+    const deleting = deleteGroup(1);
+    const pending = loadGroups();
+    await deleting;
+    expect(allGroups()).toEqual([]);
+    await pending;
+    expect(allGroups()).toEqual([]);
+  });
+
+  test("启停的 PUT 晚于下一次启停返回时，以下一次为准", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS);
+    const first = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    await setGroupEnabled(1, true);
+    await first;
+
+    expect(backend.groups[0].enabled).toBe(true);
+    expect(allGroups()[0].enabled).toBe(true);
+  });
+
+  test("被下一次启停取代的失败不出横幅", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS, SERVER_ERROR);
+    const first = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    await setGroupEnabled(1, true);
+    await first;
+
+    expect(allGroups()[0].enabled).toBe(true);
+    expect(currentNotice()).toBeNull();
+  });
+
+  test("载入路由组途中拨的开关不被晚到的旧列表拨回", async () => {
+    await signIn();
+    backend.delayNext("GET", "/groups", SLOW_MS, { status: 200, body: { groups: [...backend.groups] } });
+    backend.delayNext("PUT", "/groups/1", SLOW_MS * 2);
+    const pending = loadGroups();
+    const toggling = setGroupEnabled(1, false);
+    await pending;
+    expect(allGroups()[0].enabled).toBe(false);
+
+    await toggling;
+    expect(allGroups()[0].enabled).toBe(false);
+    expect(backend.groups[0].enabled).toBe(false);
+  });
+
+  test("启停取最新记录失败时开关回到原位，横幅报启停失败", async () => {
+    await signIn();
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    await setGroupEnabled(1, false);
+
+    expect(allGroups()[0].enabled).toBe(true);
+    expect(currentNotice()).toBe("停用路由组失败：数据库写入失败");
+  });
+
+  test("启停失败期间新建了别的路由组，开关仍回到原位", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS, SERVER_ERROR);
+    const toggling = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    await saveGroup(null, { ...CHEAP_GROUP, alias: "opus-fast" });
+    await toggling;
+
+    expect(aliases()).toEqual(["sonnet-cheap", "opus-fast"]);
+    expect(allGroups()[0].enabled).toBe(true);
+    expect(currentNotice()).toBe("停用路由组失败：数据库写入失败");
+  });
+
+  test("启停的 PUT 在途时删掉路由组，晚到的响应不把它加回", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS);
+    const toggling = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    await deleteGroup(1);
+    await toggling;
+
+    expect(allGroups()).toEqual([]);
+  });
+
+  test("启停的 PUT 在途时保存了编辑，晚到的响应不回退编辑", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS);
+    const toggling = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    await saveGroup(1, { ...CHEAP_GROUP, max_discount_ratio: 0.8 });
+    await toggling;
+
+    expect(backend.groups[0].max_discount_ratio).toBe(0.8);
+    expect(allGroups()[0].max_discount_ratio).toBe(0.8);
+  });
+
+  test("别处删掉的路由组不被晚到的启停响应加回列表", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS);
+    const toggling = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    backend.groups = [];
+    await loadGroups();
+    expect(allGroups()).toEqual([]);
+
+    await toggling;
+    expect(allGroups()).toEqual([]);
   });
 });

@@ -44,7 +44,7 @@ let client: ApiClient | null = null;
 let session = 0;
 let dashboardLoad = 0;
 let groupsVersion = 0;
-const toggleSeq = new Map<number, number>();
+const groupSeq = new Map<number, number>();
 
 export const authState = () => auth();
 export const authError = () => authFailure();
@@ -55,6 +55,9 @@ export const livePools = () => live();
 export const requestLogs = () => logs();
 export const isRefreshing = () => refreshing();
 export const currentNotice = () => notice();
+
+/** 本会话按 `id` 改过这个路由组的次数；发起修改前后不相等，说明中途又有修改或删除。 */
+export const groupRevision = (id: number) => groupSeq.get(id) ?? 0;
 
 export function dismissNotice() {
   notice.set(null);
@@ -87,7 +90,6 @@ export function secondsUntilNextPoll(): number | null {
 function lock(reason: string | null) {
   session += 1;
   groupsVersion += 1;
-  toggleSeq.clear();
   client = null;
   batch(() => {
     auth.set("locked");
@@ -134,13 +136,29 @@ async function reportFailure<T>(action: string, task: () => Promise<T>): Promise
   }
 }
 
-function putGroup(group: Group) {
+function bumpGroup(id: number): number {
   groupsVersion += 1;
+  const seq = groupRevision(id) + 1;
+  groupSeq.set(id, seq);
+  return seq;
+}
+
+function insertGroup(group: Group) {
+  bumpGroup(group.id);
   groups.update((list) =>
     list.some((item) => item.id === group.id)
       ? list.map((item) => (item.id === group.id ? group : item))
       : [...list, group],
   );
+}
+
+function replaceExistingGroup(group: Group) {
+  bumpGroup(group.id);
+  groups.update((list) => list.map((item) => (item.id === group.id ? group : item)));
+}
+
+function setLocalEnabled(id: number, enabled: boolean) {
+  groups.update((list) => list.map((item) => (item.id === id ? { ...item, enabled } : item)));
 }
 
 function reportRefreshError(refreshError: string | undefined) {
@@ -241,10 +259,11 @@ export async function clearCooldown(key: string) {
 
 export async function blockProvider(groupId: number, provider: string) {
   const startedIn = session;
+  const seq = bumpGroup(groupId);
   await reportFailure("拉黑供应商", async () => {
     const updated = await request((api) => api.blockProvider(groupId, provider));
-    if (!updated || startedIn !== session) return;
-    putGroup(updated);
+    if (!updated || startedIn !== session || groupSeq.get(groupId) !== seq) return;
+    replaceExistingGroup(updated);
     reportRefreshError(updated.refresh_error);
   });
   if (startedIn !== session) return;
@@ -263,47 +282,59 @@ export async function loadGroups(): Promise<Group[] | undefined> {
 
 /**
  * 启停一个路由组。先把开关拨到新位置，再取最新的完整记录，只改 `enabled` 后整体 `PUT`；
- * 失败时列表回到服务器的状态。同一路由组连按时只有最后一次的结果和报错生效。
+ * 失败时开关回到服务器上的位置。期间这个路由组又被启停、编辑、拉黑或删除时，这次的结果和报错作废。
  */
 export async function setGroupEnabled(id: number, enabled: boolean) {
   const startedIn = session;
-  const seq = (toggleSeq.get(id) ?? 0) + 1;
-  toggleSeq.set(id, seq);
-  groupsVersion += 1;
-  groups.update((list) => list.map((item) => (item.id === id ? { ...item, enabled } : item)));
+  const current = groups().find((item) => item.id === id);
+  if (!current) return;
+  const previous = current.enabled;
+  const seq = bumpGroup(id);
+  setLocalEnabled(id, enabled);
   try {
     const latest = (await request((api) => api.listGroups()))?.find((item) => item.id === id);
-    if (toggleSeq.get(id) !== seq) return;
-    if (!latest || startedIn !== session) return;
+    if (!latest || startedIn !== session || groupSeq.get(id) !== seq) return;
     const updated = await request((api) => api.replaceGroup(id, { ...payloadOf(latest), enabled }));
-    if (toggleSeq.get(id) !== seq) return;
-    if (!updated || startedIn !== session) return;
-    putGroup(updated);
+    if (!updated || startedIn !== session || groupSeq.get(id) !== seq) return;
+    replaceExistingGroup(updated);
     reportRefreshError(updated.refresh_error);
   } catch (error) {
-    if (toggleSeq.get(id) !== seq || startedIn !== session) return;
+    if (startedIn !== session || groupSeq.get(id) !== seq) return;
     notice.set(`${enabled ? "启用" : "停用"}路由组失败：${messageOf(error)}`);
-    await loadGroups();
+    bumpGroup(id);
+    setLocalEnabled(id, previous);
   }
 }
 
 /** 创建（`id` 为 `null`）或整体替换路由组。校验失败等错误抛给表单显示。 */
 export async function saveGroup(id: number | null, payload: GroupPayload): Promise<Group | undefined> {
   const startedIn = session;
-  const saved = await request((api) => (id === null ? api.createGroup(payload) : api.replaceGroup(id, payload)));
+  if (id === null) {
+    const created = await request((api) => api.createGroup(payload));
+    if (!created || startedIn !== session) return undefined;
+    insertGroup(created);
+    reportRefreshError(created.refresh_error);
+    void refreshDashboard();
+    return created;
+  }
+  const seq = bumpGroup(id);
+  const saved = await request((api) => api.replaceGroup(id, payload));
   if (!saved || startedIn !== session) return undefined;
-  putGroup(saved);
-  reportRefreshError(saved.refresh_error);
+  if (groupSeq.get(id) === seq) {
+    replaceExistingGroup(saved);
+    reportRefreshError(saved.refresh_error);
+  }
   void refreshDashboard();
   return saved;
 }
 
-/** `DELETE /groups/{id}` 确认删掉之后才从列表里去掉。 */
+/** `DELETE /groups/{id}` 确认删掉之后才从列表里去掉；发出请求时就作废这个路由组在途的其他修改。 */
 export async function deleteGroup(id: number) {
   const startedIn = session;
+  bumpGroup(id);
   const deleted = await reportFailure("删除路由组", () => request((api) => api.deleteGroup(id)));
   if (!deleted || startedIn !== session) return;
-  groupsVersion += 1;
+  bumpGroup(id);
   groups.update((list) => list.filter((item) => item.id !== id));
   await refreshDashboard();
 }

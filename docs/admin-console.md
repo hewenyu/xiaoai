@@ -43,7 +43,8 @@
 `PUT /groups/{id}` 整体替换记录，所以：
 
 - 列表上的启停开关先 `GET /groups` 取最新记录，只改 `enabled`，再把 `payloadOf`（`src/store.ts`）列出的全部字段 `PUT` 回去。
-- 点"编辑"时先 `GET /groups`，用最新记录填表单。
+- 点"编辑"时先 `GET /groups`，用最新记录填表单。等待期间这个路由组被启停或删除时不打开抽屉。
+- 同一路由组的启停、编辑、拉黑、删除按发起顺序生效：后发起的修改作废先前在途的结果和报错；本会话改过列表后，晚到的旧列表不写回。启停失败时开关回到拨动前的位置，横幅报启停失败。
 - `payloadOfForm`（`src/pages/groupForm.ts`）从原记录的 `filters`、`schedule` 出发，只覆盖表单里有输入的字段。表单没有输入的字段（`schedule` 顶层的 `utc_days`、`utc_start`、`utc_end`，表单不认识的量化精度）原样带回。
 - 留空的阈值、没勾选的量化精度列表、没有时间窗时，对应字段从请求体里去掉。
 
@@ -91,6 +92,7 @@ OpenRouter 裸价上限     = baseline × max_discount_ratio ÷ fee_multiplier
 |---|---|
 | `src/utils/schedule.test.ts` | 时间窗换算和逆运算，含 `UTC+8`、`UTC-8`、半小时时区和逐时刻的等价检查 |
 | `src/pages/groupForm.test.ts` | 表单与请求体的往返、校验 |
+| `src/store.test.ts` | 会话切换、同会话内并发的载入、启停、编辑、删除谁先谁后，启停失败的回滚 |
 | `Gallery.test.tsx` | `src/ui/` 每种控件的按压、切换、下拉、抽屉 |
 | `App.test.tsx` | 从登录到三个页面的完整操作，断言发给管理 API 的方法、路径、请求头和请求体 |
 

@@ -386,6 +386,44 @@ test("点了编辑、在路由组返回前又点新建时，晚到的路由组�
   expect(app.value("label:别名 alias")).toBe("");
 });
 
+test("点了编辑、在路由组返回前删掉这个路由组时，晚到的路由组不打开编辑抽屉", async () => {
+  const backend = seededBackend();
+  const app = await openConsole(backend);
+  await signIn(app);
+  await openSection(app, "路由组规则", "groups-page");
+  backend.delayNext("GET", "/groups", 2000);
+  await app.press("label:编辑 sonnet-cheap");
+  app.onDialog(() => "删除");
+  await app.press("label:删除 sonnet-cheap");
+  await app.waitFor("还没有路由组");
+
+  await app.wait(3000);
+  expect(backend.callsTo("GET", "/groups")).toHaveLength(2);
+  expect(app.shows("编辑路由组 sonnet-cheap")).toBe(false);
+  expect(app.shows("还没有路由组")).toBe(true);
+});
+
+test("保存在途时取消再新建，晚到的保存结果不关新建抽屉", async () => {
+  const backend = seededBackend();
+  const app = await openConsole(backend);
+  await signIn(app);
+  await openSection(app, "路由组规则", "groups-page");
+  await app.press("label:编辑 sonnet-cheap");
+  await app.waitFor("编辑路由组 sonnet-cheap");
+  backend.delayNext("PUT", "/groups/1", 2000);
+  await app.press("role:button[保存路由组]");
+  await app.press("role:button[取消]");
+  await app.waitFor("编辑路由组 sonnet-cheap", { state: "gone" });
+  await app.press("role:button[新建路由组…]");
+  await app.waitFor("text:新建路由组");
+  expect(app.enabled("role:button[保存路由组]")).toBe(true);
+
+  await app.wait(3000);
+  expect(backend.callsTo("PUT", "/groups/1")).toHaveLength(1);
+  expect(app.shows("text:新建路由组")).toBe(true);
+  expect(app.enabled("role:button[保存路由组]")).toBe(true);
+});
+
 test("新建路由组：填错不提交；UTC+8 的 06:00–10:00 拆成两个 UTC 子窗口 POST", async () => {
   const backend = seededBackend();
   const app = await openConsole(backend);

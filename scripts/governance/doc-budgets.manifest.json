@@ -6,5 +6,6 @@
   ".agents/notes/README.md": 800,
   ".agents/notes/{proposed,implemented}/**/*.md": 1200,
   "README.md": 2000,
+  "web/DESIGN.md": 2000,
   ".kiln/agent/review.md": 2500
 }

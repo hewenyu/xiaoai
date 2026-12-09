@@ -135,7 +135,7 @@
 
 ## `internal/admin`
 
-`New(store, router, adminPassword, opts...)` 的选项：`WithNow`。`Register(mux)` 把处理器挂在 `/admin/api/`。
+`New(store, router, adminPassword, opts...)` 的选项：`WithNow`。`Register(mux)` 把处理器挂在 `/admin/api/`。前端的调用见 [admin-console.md](admin-console.md)。
 
 ### CORS 与鉴权
 

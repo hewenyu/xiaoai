@@ -4,13 +4,14 @@
 
 ```bash
 go mod tidy -diff
-make lint        # go mod tidy -diff + go vet + make lint-docs
-make test        # go vet + go test -race
+make lint        # 上一条 + go vet + make lint-docs + make lint-web
+make test        # go vet + go test -race + make test-web
 make build       # CGO_ENABLED=0，产物 dist/local/or-arbiter
 go test -v -race ./... 2>&1 | grep -E -- '--- SKIP'    # 预期没有输出
 ```
 
 - 工具链受管理（`.kiln/agent/config.yml` 的 `requirements.tools: [go, node]`）。每条 `go`、`make`、`node` 命令前面加上任务说明给出的 `kiln-orca task … exec --`，用 `.kiln/runtimes.lock` 锁定的版本，不用本机 `PATH` 里的，也不自己安装。
+- `make lint-web`、`make test-web` 要 `nsh` 0.6.1（不受管理）。没有时分开跑其余各步，这两项写进 unverified。
 - `go test -race` 在 Linux 上要求 cgo，`make test` 在 Linux 上以 `CGO_ENABLED=1` 运行它，需要节点上有 C 编译器。没有时写进 unverified，不作为 finding。
 - 命令因本次改动失败：作为 finding（severity high，evidence reproduced），在 proof 中写清命令、退出码和关键输出。
 - 失败与本次改动无关（`master` 上同样失败、环境问题）：不作为 finding。解决了的写进 env_notes，没解决的写进 unverified。

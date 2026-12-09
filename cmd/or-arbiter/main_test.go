@@ -266,7 +266,11 @@ func TestFullAssemblyFromEmptyDatabaseToProxiedStream(t *testing.T) {
 		t.Errorf("GET /admin Location = %q，期望 /admin/", got)
 	}
 	res, body = c.expect(http.StatusOK, "GET", "/admin/", "")
-	if !strings.HasPrefix(res.Header.Get("Content-Type"), "text/html") || !strings.Contains(body, "or-arbiter admin console") {
+	isHTML := strings.HasPrefix(res.Header.Get("Content-Type"), "text/html") &&
+		res.Header.Get("Content-Security-Policy") != "" &&
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(body)), "<!doctype html>")
+	isConsole := strings.Contains(body, "or-arbiter admin console") || strings.Contains(body, "cc.xiaoai.orarbiter.admin")
+	if !isHTML || !isConsole {
 		t.Errorf("GET /admin/ = %s（%s）", body, res.Header.Get("Content-Type"))
 	}
 

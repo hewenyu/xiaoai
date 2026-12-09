@@ -25,7 +25,7 @@ Status: implemented
 - `no-dataplane-disk-or-db`：`internal/proxy/**`、`internal/router/**` 的非测试文件不导入 `internal/store`、`database/sql`、`modernc.org/sqlite`，不调用 `os.Open`、`os.Create`、`os.WriteFile`、`os.ReadFile`、`os.Mkdir` 等文件函数。
 - `no-raw-constant-time-compare`：`internal/config` 之外的非测试代码不调用 `subtle.ConstantTimeCompare`。
 
-**Kiln CI。** `.kiln/workflows/ci.yml` 有 `governance`、`test`、`build` 三个 job，容器镜像固定 digest。`.kiln/merge.yml` 要求这三个 job 和 `ai-review` 都通过才合并；`.kiln/agent/config.yml` 让 Codex 按 `.kiln/agent/review.md` 审计每个 PR。Go 和 Node 的版本锁在 `.kiln/runtimes.lock`。
+**Kiln CI。** `.kiln/workflows/ci.yml` 有 `governance`、`test`、`web`、`build` 四个 job，容器镜像固定 digest。`.kiln/merge.yml` 要求这四个 job 和 `ai-review` 都通过才合并；`.kiln/agent/config.yml` 让 Codex 按 `.kiln/agent/review.md` 审计每个 PR。Go 和 Node 的版本锁在 `.kiln/runtimes.lock`。
 
 ## Alternatives considered
 

@@ -2,6 +2,7 @@ method: squash
 required:
   - ci/governance
   - ci/test
+  - ci/web
   - ci/build
   - ai-review
 auto: true

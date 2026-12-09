@@ -33,9 +33,30 @@ jobs:
       - name: race tests
         # go test -race 在 Linux 上要求 cgo；只有这一步打开，产物由 build job 以 CGO_ENABLED=0 构建。
         run: CGO_ENABLED=1 go test -race ./...
+  web:
+    runs-on: linux/arm64
+    # nsh 的 Linux 发行包要求 glibc 2.39 以上；这个 Go 镜像是 Debian 13（glibc 2.41），自带 make、curl 和 sha256sum。
+    container: docker.io/library/golang@sha256:2920bb124f1a2e12a1d39f0cab756ae0068441ee1da7655dec7f5e374944095b
+    inputs: [Makefile, web/]
+    network: true
+    env:
+      NSH_VERSION: v0.6.1
+      NSH_SHA256: d7d54b8a62aa8bd4a9fb73fcc0abce8cc565185926f226aa90f48622f3e410a3
+    timeout-minutes: 20
+    steps:
+      - name: 下载并校验固定版本的 nsh，类型检查、测试并打包管理台
+        run: |
+          curl -fsSL -o /tmp/nsh.tar.gz "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/nsh-linux-arm64.tar.gz"
+          echo "${NSH_SHA256}  /tmp/nsh.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/nsh.tar.gz -C /tmp
+          make lint-web test-web web NSH=/tmp/nsh/bin/nsh
+    outputs:
+      dist: internal/webui/dist/admin/
   build:
+    needs: [web]
     runs-on: linux/arm64
     container: docker.io/library/golang@sha256:2920bb124f1a2e12a1d39f0cab756ae0068441ee1da7655dec7f5e374944095b
+    fetch: [{ from: web.dist, to: internal/webui/dist/admin/ }]
     network: true
     env:
       GOTOOLCHAIN: local
@@ -45,8 +66,9 @@ jobs:
       - { name: gocache, env: GOCACHE }
     timeout-minutes: 10
     steps:
-      - name: 构建 Linux ARM64 二进制
+      - name: 构建内嵌管理台的 Linux ARM64 二进制
         run: |
+          test -f internal/webui/dist/admin/index.html
           make build VERSION=${{ github.sha }}
           sha256sum dist/local/or-arbiter
     outputs:

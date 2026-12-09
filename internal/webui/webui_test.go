@@ -2,9 +2,11 @@ package webui
 
 import (
 	"io"
+	"io/fs"
 	"mime"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -50,6 +52,8 @@ func TestAdminWithoutTrailingSlashRedirects(t *testing.T) {
 	}
 }
 
+const placeholderMarker = "or-arbiter admin console"
+
 func TestEmbeddedIndexIsServed(t *testing.T) {
 	res, body := serve(t, Handler(), http.MethodGet, "/admin/")
 
@@ -62,8 +66,100 @@ func TestEmbeddedIndexIsServed(t *testing.T) {
 	if got := res.Header.Get("Content-Security-Policy"); got != wantCSP {
 		t.Errorf("Content-Security-Policy = %q，期望 %q", got, wantCSP)
 	}
-	if !strings.Contains(body, "or-arbiter admin console") {
-		t.Errorf("响应体缺少 %q：%s", "or-arbiter admin console", body)
+	if !strings.HasPrefix(strings.ToLower(body), "<!doctype html>") {
+		t.Errorf("响应体不是以 <!doctype html> 开头的 HTML：%.80s", body)
+	}
+	if _, err := fs.Stat(embedded, path.Join(builtRoot, indexFile)); err != nil && !strings.Contains(body, placeholderMarker) {
+		t.Errorf("没有内嵌 %s 时应返回占位页，响应体：%.80s", builtRoot, body)
+	}
+}
+
+func TestEveryEmbeddedFileIsServed(t *testing.T) {
+	admin := builtOrPlaceholder(embedded)
+	h := HandlerFS(admin)
+	served := 0
+
+	err := fs.WalkDir(admin, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		served++
+		if ext := path.Ext(name); ext == ".gz" || ext == ".br" {
+			t.Errorf("内嵌了预压缩副本 %s", name)
+		}
+		target := mountPath + "/" + name
+		if name == indexFile {
+			target = mountPath + "/"
+		}
+		want, err := fs.ReadFile(admin, name)
+		if err != nil {
+			return err
+		}
+		res, body := serve(t, h, http.MethodGet, target)
+		if res.StatusCode != http.StatusOK {
+			t.Errorf("GET %s 状态码 = %d，期望 200", target, res.StatusCode)
+		}
+		if body != string(want) {
+			t.Errorf("GET %s 的响应体与内嵌文件不一致（%d 字节，期望 %d 字节）", target, len(body), len(want))
+		}
+		if got := res.Header.Get("Content-Type"); path.Ext(name) == ".wasm" && got != "application/wasm" {
+			t.Errorf("GET %s Content-Type = %q，期望 application/wasm", target, got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("遍历内嵌文件: %v", err)
+	}
+	if served == 0 {
+		t.Fatal("内嵌的管理后台没有任何文件")
+	}
+}
+
+func TestPlaceholderIsServedUntilAdminIsBuilt(t *testing.T) {
+	for name, dist := range map[string]fstest.MapFS{
+		"只有 .gitkeep":            {"dist/.gitkeep": {}},
+		"admin 目录里没有 index.html": {"dist/.gitkeep": {}, "dist/admin/nsh.0a1b.wasm": {Data: wasmBody}},
+	} {
+		res, body := serve(t, HandlerFS(builtOrPlaceholder(dist)), http.MethodGet, "/admin/")
+		if res.StatusCode != http.StatusOK {
+			t.Errorf("%s：状态码 = %d，期望 200", name, res.StatusCode)
+		}
+		if !strings.Contains(body, placeholderMarker) {
+			t.Errorf("%s：响应体缺少 %q：%s", name, placeholderMarker, body)
+		}
+		if res, _ := serve(t, HandlerFS(builtOrPlaceholder(dist)), http.MethodGet, "/admin/nsh.0a1b.wasm"); res.StatusCode != http.StatusNotFound {
+			t.Errorf("%s：占位页之外的文件状态码 = %d，期望 404", name, res.StatusCode)
+		}
+	}
+}
+
+func TestBuiltAdminReplacesPlaceholder(t *testing.T) {
+	const builtIndex = `<!doctype html><script type="module" src="./nsh.0a1b.js"></script>`
+	h := HandlerFS(builtOrPlaceholder(fstest.MapFS{
+		"dist/.gitkeep":            {},
+		"dist/admin/index.html":    {Data: []byte(builtIndex)},
+		"dist/admin/nsh.0a1b.js":   {Data: []byte("export {}")},
+		"dist/admin/nsh.0a1b.wasm": {Data: wasmBody},
+	}))
+
+	res, body := serve(t, h, http.MethodGet, "/admin/")
+	if res.StatusCode != http.StatusOK || body != builtIndex {
+		t.Errorf("GET /admin/ = %d %q，期望 200 和构建出的 index.html", res.StatusCode, body)
+	}
+	if got := res.Header.Get("Content-Security-Policy"); got != wantCSP {
+		t.Errorf("Content-Security-Policy = %q，期望 %q", got, wantCSP)
+	}
+
+	res, body = serve(t, h, http.MethodGet, "/admin/nsh.0a1b.wasm")
+	if res.StatusCode != http.StatusOK || body != string(wasmBody) {
+		t.Errorf("GET /admin/nsh.0a1b.wasm = %d %q，期望 200 和 wasm 内容", res.StatusCode, body)
+	}
+	if got := res.Header.Get("Content-Type"); got != "application/wasm" {
+		t.Errorf("Content-Type = %q，期望 application/wasm", got)
+	}
+
+	if res, _ := serve(t, h, http.MethodGet, "/admin/.gitkeep"); res.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /admin/.gitkeep 状态码 = %d，期望 404", res.StatusCode)
 	}
 }
 

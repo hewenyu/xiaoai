@@ -8,6 +8,7 @@
 |---|---|---|
 | 根 [AGENTS.md](../AGENTS.md) | 每次会话都要遵守的规则，每条一到三行并链接归属 | 示例、步骤、从别处抄来的细节 |
 | [architecture.md](architecture.md) | 当前 commit 已存在的模块、HTTP 路由、构建契约、环境变量、治理门禁、CI | 尚未实现的模块、决策理由 |
+| [pricing-and-routing.md](pricing-and-routing.md) | 定价与选路契约 | 理由 |
 | [README.md](../README.md) | 构建、运行和开发命令 | 设计 |
 | [.kiln/agent/review.md](../.kiln/agent/review.md) | 审计标准 | 项目通用约定（在根 `AGENTS.md`） |
 | [.agents/notes/](../.agents/notes/README.md) | 决定的原因、被否决的方案、未实现模块的设计（`proposed/`） | 现状说明 |

@@ -18,10 +18,18 @@
       "exclude": ["**/*_test.go"],
       "docs": ["docs/architecture.md"],
       "read": [
-        ".agents/notes/proposed/architecture/2026-12-08-pricing-overrides-and-water-filling-max-price.md",
-        ".agents/notes/proposed/architecture/2026-12-08-two-tier-cluster-anchor-routing-and-sqlite-dsn.md",
         ".agents/notes/proposed/architecture/2026-12-08-sse-frame-preread-failover-and-4xx-isolation.md",
         ".agents/notes/proposed/architecture/2026-12-08-nsh-web-embed-and-admin-api-contracts.md"
+      ]
+    },
+    {
+      "id": "pricing-and-routing",
+      "paths": ["internal/config/**", "internal/store/**", "internal/openrouter/**", "internal/router/**"],
+      "exclude": ["**/*_test.go"],
+      "docs": ["docs/pricing-and-routing.md", "docs/architecture.md"],
+      "read": [
+        ".agents/notes/implemented/architecture/2026-12-08-two-tier-cluster-anchor-routing-and-sqlite-dsn.md",
+        ".agents/notes/proposed/architecture/2026-12-08-pricing-overrides-and-water-filling-max-price.md"
       ]
     },
     {

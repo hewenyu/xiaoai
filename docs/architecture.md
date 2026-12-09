@@ -8,8 +8,14 @@
 |---|---|
 | `cmd/or-arbiter` | 进程入口：读环境变量、装配路由、监听、优雅关停 |
 | `internal/webui` | 托管内嵌的管理台静态文件 |
+| `internal/config` | 解析环境变量；密钥的定长摘要常量时间比较 |
+| `internal/store` | SQLite 持久化：设置项和路由组 |
+| `internal/openrouter` | `/endpoints` 客户端、分时价格求值、`max_price` 计算 |
+| `internal/router` | 内存路由表快照、选路排序、冷却池、会话粘性、审计日志 |
 
-`go.mod` 的模块路径是 `github.com/hewenyu/xiaoai`，没有第三方依赖。
+后四个包的契约在 [pricing-and-routing.md](pricing-and-routing.md)。`cmd/or-arbiter` 只导入 `internal/webui`。
+
+`go.mod` 的模块路径是 `github.com/hewenyu/xiaoai`。直接依赖只有纯 Go 的 SQLite 驱动 `modernc.org/sqlite`，`CGO_ENABLED=0` 下可以构建。
 
 ### `cmd/or-arbiter`
 
@@ -46,6 +52,11 @@
 | 变量 | 默认值 | 含义 |
 |---|---|---|
 | `LISTEN_ADDR` | `:8090` | HTTP 监听地址 |
+| `DB_PATH` | `./arbiter.db` | SQLite 数据库文件路径 |
+| `INTERNAL_API_KEY` | 无，必填 | 下游调用网关用的密钥 |
+| `ADMIN_PASSWORD` | 无，必填 | 管理台密码 |
+
+`cmd/or-arbiter` 自己读 `LISTEN_ADDR`。四个变量的解析和必填校验在 `internal/config.Load`，`cmd/or-arbiter` 不调用它。
 
 ## 构建契约
 

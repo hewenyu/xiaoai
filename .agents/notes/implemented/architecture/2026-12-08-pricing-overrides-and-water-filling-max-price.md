@@ -1,6 +1,6 @@
 # Agent Note: 分时定价按请求瞬时求值，blended 锁价用三行双向注水，不用抬高单项上限或双填 1.4x
 
-Status: proposed
+Status: implemented
 
 ## Problem
 
@@ -14,13 +14,13 @@ OpenRouter `GET /api/v1/models/{author}/{slug}/endpoints` 返回的低价端点�
 
 `blended` 模式按输入输出 4:1 加权判定红线，`max_price` 只能分别限制两个单价，预算怎样拆决定了误杀还是漏防。
 
-## Proposal
+## Decision
 
-`internal/openrouter` 解析端点并计算入池价，`internal/router` 判定红线，`internal/proxy` 注入 `max_price`。
+`internal/openrouter` 解析端点并计算入池价，`internal/router` 判定红线，`internal/proxy` 注入 `max_price`。契约在 [docs/pricing-and-routing.md](../../../../docs/pricing-and-routing.md) 和 [docs/proxy-and-admin.md](../../../../docs/proxy-and-admin.md)。
 
 **端点剔除。** 满足任一条件的端点不入池：`status != 0`；输入或输出单价 `<= 0`；`discount >= 1`；`pricing.request > 0`。
 
-**单位与手续费。** `/endpoints` 的价格是单 Token 美元字符串，乘 $10^6$ 得裸单价 $p_0$、$c_0$（USD / 1M Tokens），$c_0 = \max(\text{completion}, \text{internal\_reasoning})$；价格已是折后价，不再乘 `(1 - discount)`。管理台展示和加权成本排序用含费成本 $p_0 \cdot \text{fee\_multiplier}$、$c_0 \cdot \text{fee\_multiplier}$，设置项 `fee_multiplier` 大于 0，默认 `1.055`。`max_price` 校验不含手续费的裸单价，所以路由组基准原价 $P_{\text{base,in}}$、$P_{\text{base,out}}$（USD / 1M Tokens）和最高折扣率红线 $d \in (0, 1]$ 先折算成裸价红线上限：
+**单位与手续费。** `/endpoints` 的价格是单 Token 美元字符串，乘 $10^6$ 得裸单价 $p_0$、$c_0$（USD / 1M Tokens），$c_0 = \max(\text{completion}, \text{internal\_reasoning})$；价格已是折后价，不再乘 `(1 - discount)`。管理台展示和加权成本排序用含费成本 $p_0 \cdot \text{fee\_multiplier}$、$c_0 \cdot \text{fee\_multiplier}$，设置项 `fee_multiplier` 在 `[0.01, 100]` 内，默认 `1.055`。`max_price` 校验不含手续费的裸单价，所以路由组基准原价 $P_{\text{base,in}}$、$P_{\text{base,out}}$（USD / 1M Tokens）和最高折扣率红线 $d \in (0, 1]$ 先折算成裸价红线上限：
 
 $$K_{\text{in}} = \frac{P_{\text{base,in}} \times d}{\text{fee\_multiplier}},\qquad K_{\text{out}} = \frac{P_{\text{base,out}} \times d}{\text{fee\_multiplier}}$$
 
@@ -53,17 +53,12 @@ $$M_c = \min(C_{\text{out}}, B - 4M_p)$$
 - **不做 `grace_buffer` 采样。** 落选：关窗前几秒的请求按关窗后的价格计费。
 - **`UTCStart`、`UTCEnd` 用 `int`。** 落选：零值分不清缺省和显式的 `0`，只写 `utc_days` 的 override 成了零长度窗口。
 
-## Acceptance criteria
+## Consequences
 
-- 表驱动单测：四类剔除条件各一例；`internal_reasoning > completion` 时 $c_0$ 取前者；带 `discount` 的单价不被二次打折。
-- `fee_multiplier` 单测：基准原价 `10`、$d = 0.5$、`fee_multiplier = 1.055` 时 $K_{\text{in}} = 5 / 1.055$；裸价等于 $K_{\text{in}}$ 的端点入池，略高的不入池；`strict` 下发的 `max_price.prompt` 等于 $K_{\text{in}}$。
-- 分时窗口单测：只有 `utc_days` 的 override 全天生效，没有 `utc_days` 的每天生效；`utc_end: 0` 的窗口在 `23:59` 生效；`1630..30` 在 `16:30`、`23:59`、`00:29` 生效，在 `00:30`、`16:29` 不生效；`now` 距关窗 10 秒时取关窗后的高价，距 20 秒时取窗内价。
-- `blended` 单测对合格端点断言 $4M_p + M_c \le B$、$p_0 \le M_p \le C_{\text{in}}$、$c_0 \le M_c \le C_{\text{out}}$，覆盖 $C_{\text{out}}$ 截断、$C_{\text{in}}$ 截断和 $S = 0$。
+- 表驱动单测覆盖：四类剔除条件；`internal_reasoning > completion` 时 $c_0$ 取前者；带 `discount` 的单价不被二次打折；裸价等于 $K_{\text{in}}$ 的端点入池、略高的不入池；只有 `utc_days` 的 override、`utc_end: 0`、跨零点的 `1630..30`；距关窗 10 秒取高价、20 秒取窗内价。
+- `blended` 单测对合格端点断言 $4M_p + M_c \le B$、$p_0 \le M_p \le C_{\text{in}}$、$c_0 \le M_c \le C_{\text{out}}$，覆盖两种截断和 $S = 0$。
 - 变异验证：删掉第三行、把 $S/2$ 改成 $S$、去掉除以 `fee_multiplier`、把跨零点的 `||` 改成 `&&`，各有断言失败。
-- 注入的 `max_price` 恒带 `"request": 0`。
-
-## Risks
-
+- `internal/proxy` 的单测断言每次转发（含升舱）的 `max_price` 带 `"request": 0`。
 - `grace_buffer` 让即将涨价的端点提前按高价处理，关窗前少赚差价。
 - OpenRouter 改变 `overrides` 的形状、`max_price` 的语义或手续费率时，锁价静默失效，单测发现不了。
 - 公式假设输入输出权重固定为 4:1，真实比例偏离时实际折数偏离红线。

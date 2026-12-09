@@ -12,16 +12,22 @@
 | `internal/store` | SQLite 持久化：设置项和路由组 |
 | `internal/openrouter` | `/endpoints` 客户端、分时价格求值、`max_price` 计算 |
 | `internal/router` | 内存路由表快照、选路排序、冷却池、会话粘性、审计日志 |
+| `internal/proxy` | `/v1/messages`、`/v1/responses` 的同构透传、SSE 预读与升舱、`/v1/models` |
+| `internal/admin` | 管理 API `/admin/api/*` |
 
-后四个包的契约在 [pricing-and-routing.md](pricing-and-routing.md)。`cmd/or-arbiter` 只导入 `internal/webui`。
+`config`、`store`、`openrouter`、`router` 的契约在 [pricing-and-routing.md](pricing-and-routing.md)，`proxy`、`admin` 的在 [proxy-and-admin.md](proxy-and-admin.md)。`internal/proxy` 不导入 `internal/store`。
 
 `go.mod` 的模块路径是 `github.com/hewenyu/xiaoai`。直接依赖只有纯 Go 的 SQLite 驱动 `modernc.org/sqlite`，`CGO_ENABLED=0` 下可以构建。
 
 ### `cmd/or-arbiter`
 
-`newMux()` 在一个 `http.ServeMux` 上注册全部路由。`serve()` 用 `http.Server` 在给定的监听器上提供服务，`ReadHeaderTimeout` 是 10 秒。
+`run()` 用 `config.Load(os.Getenv)` 读环境变量，缺少必填变量时返回错误，进程退出。
 
-进程收到 `SIGINT` 或 `SIGTERM` 后调用 `http.Server.Shutdown`，最多等 15 秒让在途请求结束。第二次收到信号时按系统默认行为立即退出。
+`newApp(ctx, cfg, openRouterBaseURL)` 依次：`store.Open` 打开数据库；用 `openrouter.NewClient` 构造 `router.New`，轮询的错误写进程日志；调用 `router.Start`，它返回的错误只写日志，`openrouter_api_key` 为空时进程照常启动；在一个 `http.ServeMux` 上注册全部路由。
+
+`newServer()` 返回的 `http.Server` 的 `ReadHeaderTimeout` 是 10 秒，不设 `ReadTimeout` 和 `WriteTimeout`。
+
+进程收到 `SIGINT` 或 `SIGTERM` 后调用 `http.Server.Shutdown`，最多等 15 秒让在途请求结束，然后依次调用 `router.Close` 和 `store.Close`。第二次收到信号时按系统默认行为立即退出。
 
 ### `internal/webui`
 
@@ -43,6 +49,8 @@
 | 模式 | 响应 |
 |---|---|
 | `GET /healthz` | `200`，`Content-Type: application/json`，响应体 `{"status":"ok"}` |
+| `POST /v1/messages`、`POST /v1/responses`、`GET /v1/models` | `internal/proxy`，见 [proxy-and-admin.md](proxy-and-admin.md#internalproxy) |
+| `/admin/api/` | `internal/admin`，见 [proxy-and-admin.md](proxy-and-admin.md#internaladmin) |
 | `/admin`、`/admin/` | `internal/webui` 的处理器 |
 
 其他路径返回 `404`。
@@ -56,7 +64,7 @@
 | `INTERNAL_API_KEY` | 无，必填 | 下游调用网关用的密钥 |
 | `ADMIN_PASSWORD` | 无，必填 | 管理台密码 |
 
-`cmd/or-arbiter` 自己读 `LISTEN_ADDR`。四个变量的解析和必填校验在 `internal/config.Load`，`cmd/or-arbiter` 不调用它。
+四个变量的解析和必填校验在 `internal/config.Load`。OpenRouter 的密钥不是环境变量，它是 `settings` 表的 `openrouter_api_key`，经 `PUT /admin/api/settings` 写入。
 
 ## 构建契约
 

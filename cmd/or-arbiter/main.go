@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -11,12 +12,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hewenyu/xiaoai/internal/admin"
+	"github.com/hewenyu/xiaoai/internal/config"
+	"github.com/hewenyu/xiaoai/internal/openrouter"
+	"github.com/hewenyu/xiaoai/internal/proxy"
+	"github.com/hewenyu/xiaoai/internal/router"
+	"github.com/hewenyu/xiaoai/internal/store"
 	"github.com/hewenyu/xiaoai/internal/webui"
 )
 
 const (
-	listenAddrEnv     = "LISTEN_ADDR"
-	defaultListenAddr = ":8090"
 	readHeaderTimeout = 10 * time.Second
 	shutdownTimeout   = 15 * time.Second
 )
@@ -30,32 +35,56 @@ func main() {
 }
 
 func run() error {
+	cfg, err := config.Load(os.Getenv)
+	if err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	context.AfterFunc(ctx, stop)
 
-	ln, err := net.Listen("tcp", listenAddr())
+	a, err := newApp(ctx, cfg, openrouter.DefaultBaseURL)
 	if err != nil {
 		return err
 	}
-	log.Printf("or-arbiter %s 监听 %s", version, ln.Addr())
-	return serve(ctx, ln)
-}
-
-func listenAddr() string {
-	if addr := os.Getenv(listenAddrEnv); addr != "" {
-		return addr
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return errors.Join(err, a.close())
 	}
-	return defaultListenAddr
+	log.Printf("or-arbiter %s 监听 %s", version, ln.Addr())
+	return errors.Join(serve(ctx, ln, a.handler), a.close())
 }
 
-func newMux() *http.ServeMux {
+type app struct {
+	handler http.Handler
+	router  *router.Router
+	store   *store.Store
+}
+
+func newApp(ctx context.Context, cfg config.Config, openRouterBaseURL string) (*app, error) {
+	st, err := store.Open(ctx, cfg.DBPath)
+	if err != nil {
+		return nil, fmt.Errorf("打开数据库: %w", err)
+	}
+	rt := router.New(st, openrouter.NewClient(openrouter.WithBaseURL(openRouterBaseURL)),
+		router.WithRefreshErrorHandler(func(err error) { log.Printf("刷新路由表: %v", err) }))
+	if err := rt.Start(ctx); err != nil {
+		log.Printf("首次刷新路由表: %v", err)
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz)
-	admin := webui.Handler()
-	mux.Handle("/admin", admin)
-	mux.Handle("/admin/", admin)
-	return mux
+	proxy.New(rt, cfg.InternalAPIKey, proxy.WithBaseURL(openRouterBaseURL)).Register(mux)
+	admin.New(st, rt, cfg.AdminPassword).Register(mux)
+	console := webui.Handler()
+	mux.Handle("/admin", console)
+	mux.Handle("/admin/", console)
+	return &app{handler: mux, router: rt, store: st}, nil
+}
+
+func (a *app) close() error {
+	a.router.Close()
+	return a.store.Close()
 }
 
 func healthz(w http.ResponseWriter, _ *http.Request) {
@@ -63,11 +92,15 @@ func healthz(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }
 
-func serve(ctx context.Context, ln net.Listener) error {
-	srv := &http.Server{
-		Handler:           newMux(),
+func newServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
+}
+
+func serve(ctx context.Context, ln net.Listener, handler http.Handler) error {
+	srv := newServer(handler)
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(ln) }()

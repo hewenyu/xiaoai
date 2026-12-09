@@ -632,6 +632,12 @@ func TestActiveModelsAndLivePools(t *testing.T) {
 	if view.NextWake == nil || view.NextWake.UTC().Format(time.RFC3339) != "2026-12-09T21:59:45Z" {
 		t.Errorf("NextWake = %v，期望 night 组开窗前 15 秒", view.NextWake)
 	}
+	if view.PollIntervalSec != 60 {
+		t.Errorf("PollIntervalSec = %d，期望快照里的 60", view.PollIntervalSec)
+	}
+	if got := h.router.OpenRouterAPIKey(); got != "sk-or-test" {
+		t.Errorf("OpenRouterAPIKey = %q，期望快照里的 sk-or-test", got)
+	}
 	aliases := make([]string, 0, len(view.Pools))
 	groupIDs := make([]int64, 0, len(view.Pools))
 	for _, pool := range view.Pools {
@@ -721,8 +727,8 @@ func TestActiveModelsAndLivePools(t *testing.T) {
 	}
 
 	empty := New(&stubSource{}, newStubFetcher(), WithClock(h.clock))
-	if empty.ActiveModels(now) != nil || len(empty.LivePools(now).Pools) != 0 {
-		t.Error("没有快照时 ActiveModels 和 LivePools 应当为空")
+	if empty.ActiveModels(now) != nil || len(empty.LivePools(now).Pools) != 0 || empty.OpenRouterAPIKey() != "" {
+		t.Error("没有快照时 ActiveModels、LivePools 和 OpenRouterAPIKey 应当为空")
 	}
 }
 

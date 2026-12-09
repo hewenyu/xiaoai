@@ -9,7 +9,8 @@
 | 要做的事 | 读 |
 |---|---|
 | 已有的模块、路由、构建契约、环境变量、门禁 | [docs/architecture.md](docs/architecture.md) |
-| 改配置解析、存储、定价或选路 | [docs/pricing-and-routing.md](docs/pricing-and-routing.md)，理由在[存储与选路的决策记录](.agents/notes/implemented/architecture/2026-12-08-two-tier-cluster-anchor-routing-and-sqlite-dsn.md) |
+| 改配置解析、存储、定价或选路 | [docs/pricing-and-routing.md](docs/pricing-and-routing.md)，理由在[存储与选路](.agents/notes/implemented/architecture/2026-12-08-two-tier-cluster-anchor-routing-and-sqlite-dsn.md)和[分时定价与三行注水 `max_price`](.agents/notes/implemented/architecture/2026-12-08-pricing-overrides-and-water-filling-max-price.md) 两篇决策记录 |
+| 改代理或管理 API | [docs/proxy-and-admin.md](docs/proxy-and-admin.md)，理由在 [SSE 整帧预读升舱与非 200 四级分类](.agents/notes/implemented/architecture/2026-12-08-sse-frame-preread-failover-and-4xx-isolation.md) |
 | 写文档 | [docs/AGENTS.md](docs/AGENTS.md) |
 | 为什么这样设计、否决过什么 | [.agents/notes/](.agents/notes/README.md) |
 | 审计标准（也是写代码的标准） | [.kiln/agent/review.md](.kiln/agent/review.md) |
@@ -18,9 +19,7 @@
 
 尚未实现的模块，设计在 `.agents/notes/proposed/architecture/`。实现时逐条对照，交付后迁入 `implemented/` 并把行为写进 `docs/`：
 
-- 锁价注入（`internal/proxy` 下发 `max_price`）：[分时定价与三行注水 `max_price`](.agents/notes/proposed/architecture/2026-12-08-pricing-overrides-and-water-filling-max-price.md)
-- 代理：[SSE 整帧预读升舱与非 200 四级分类](.agents/notes/proposed/architecture/2026-12-08-sse-frame-preread-failover-and-4xx-isolation.md)
-- 管理台：[nsh 产物内嵌与管理 API 契约](.agents/notes/proposed/architecture/2026-12-08-nsh-web-embed-and-admin-api-contracts.md)
+- 管理台前端（`web/`、`make web`、本地时区时间窗的拆分）：[nsh 产物内嵌与管理 API 契约](.agents/notes/proposed/architecture/2026-12-08-nsh-web-embed-and-admin-api-contracts.md)
 
 ## 2. 架构红线
 

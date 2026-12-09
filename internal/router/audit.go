@@ -26,6 +26,8 @@ type AuditEntry struct {
 	Error            string
 	StatusCode       int
 	Attempts         int
+	Hop              int
+	DiscountRatio    float64
 	Stream           bool
 	TTFTMs           int64
 	DurationMs       int64

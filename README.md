@@ -2,7 +2,7 @@
 
 OpenRouter 二级智能算力套利网关。Go 模块 `github.com/hewenyu/xiaoai`，产物是单个二进制 `or-arbiter`。
 
-这个 commit 里的二进制提供健康检查和内嵌的管理台占位页，路由和环境变量见 [docs/architecture.md](docs/architecture.md)。
+二进制提供 Anthropic `/v1/messages` 和 OpenAI `/v1/responses` 两个代理入口、管理 API 和内嵌的管理台占位页。路由和环境变量见 [docs/architecture.md](docs/architecture.md)，代理与管理 API 的契约见 [docs/proxy-and-admin.md](docs/proxy-and-admin.md)。
 
 ## 构建与运行
 
@@ -10,11 +10,24 @@ OpenRouter 二级智能算力套利网关。Go 模块 `github.com/hewenyu/xiaoai
 
 ```sh
 make build
-LISTEN_ADDR=127.0.0.1:8090 dist/local/or-arbiter
+INTERNAL_API_KEY=<下游密钥> ADMIN_PASSWORD=<管理密码> LISTEN_ADDR=127.0.0.1:8090 dist/local/or-arbiter
 curl http://127.0.0.1:8090/healthz    # {"status":"ok"}
 ```
 
-`LISTEN_ADDR` 不设置时监听 `:8090`。管理台在 `http://127.0.0.1:8090/admin/`。
+`INTERNAL_API_KEY` 和 `ADMIN_PASSWORD` 必填。`LISTEN_ADDR` 不设置时监听 `:8090`，`DB_PATH` 不设置时数据库是 `./arbiter.db`。
+
+首次启动后写入 OpenRouter 密钥并创建路由组，代理入口才有可用的模型：
+
+```sh
+curl -X PUT http://127.0.0.1:8090/admin/api/settings \
+  -H "Authorization: Bearer <管理密码>" -d '{"openrouter_api_key":"<OpenRouter 密钥>"}'
+curl -X POST http://127.0.0.1:8090/admin/api/groups \
+  -H "Authorization: Bearer <管理密码>" \
+  -d '{"alias":"sonnet-cheap","baseline_prompt_1m":3,"baseline_completion_1m":15,"models":[{"model_id":"<author>/<slug>","tier":1}]}'
+curl http://127.0.0.1:8090/v1/models -H "Authorization: Bearer <下游密钥>"
+```
+
+管理台占位页在 `http://127.0.0.1:8090/admin/`。
 
 ## 开发
 

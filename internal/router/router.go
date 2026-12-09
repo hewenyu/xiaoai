@@ -74,6 +74,14 @@ func New(source ConfigSource, fetcher EndpointFetcher, opts ...Option) *Router {
 
 func (r *Router) Snapshot() *Snapshot { return r.snapshot.Load() }
 
+func (r *Router) OpenRouterAPIKey() string {
+	snap := r.snapshot.Load()
+	if snap == nil {
+		return ""
+	}
+	return snap.global.OpenRouterAPIKey
+}
+
 func (r *Router) Start(ctx context.Context) error {
 	r.stateMu.Lock()
 	if r.closed || r.cancelPoll != nil {

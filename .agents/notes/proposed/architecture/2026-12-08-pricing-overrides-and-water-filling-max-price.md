@@ -33,7 +33,7 @@ $$K_{\text{in}} = \frac{P_{\text{base,in}} \times d}{\text{fee\_multiplier}},\qq
 
 两个谓词取 `AND`。
 
-**提前关窗。** 端点在 `now` 的价格取 `now` 和 `(now, now + grace_buffer]` 内各分钟整点价格的最大值。`grace_buffer` 是设置项 `grace_buffer_sec`，默认 15 秒。
+**提前关窗。** 端点在 `now` 的价格取 `now` 和 `(now, now + grace_buffer]` 内各分钟整点价格的最大值。`grace_buffer` 是路由组 `schedule_json` 的 `grace_buffer_sec`，默认 15 秒。
 
 **`max_price`。** `strict` 模式的入池条件是 $p_0 \le K_{\text{in}}$、$c_0 \le K_{\text{out}}$，下发 $K_{\text{in}}$、$K_{\text{out}}$。`blended` 模式的加权预算 $B = 4K_{\text{in}} + K_{\text{out}}$，单项上限 $C_{\text{in}} = 1.4K_{\text{in}}$、$C_{\text{out}} = 1.4K_{\text{out}}$，入池条件是 $4p_0 + c_0 \le B$、$p_0 \le C_{\text{in}}$、$c_0 \le C_{\text{out}}$，上限按三行计算：
 

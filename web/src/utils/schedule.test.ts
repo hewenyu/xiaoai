@@ -210,6 +210,14 @@ describe("UTC 子窗口还原成本地窗口", () => {
     ]);
   });
 
+  test("恰好 24 小时但不从本地零点开始的窗口在本地零点拆开，往返后不变", () => {
+    const stored: UtcWindow[] = [{ utc_days: ["monday"], utc_start: 0, utc_end: 2400 }];
+    const restored = utcToLocalWindows(stored, UTC_PLUS_8);
+    expect(restored).toEqual([local(["monday"], "08:00", "24:00"), local(["tuesday"], "00:00", "08:00")]);
+    expect(restored.map(localWindowError)).toEqual([null, null]);
+    expect(localToUtcWindows(restored, UTC_PLUS_8)).toEqual(stored);
+  });
+
   test("全周生效还原成每天 00:00–24:00", () => {
     expect(utcToLocalWindows([{}], UTC_PLUS_8)).toEqual([
       local(["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"], "00:00", "24:00"),

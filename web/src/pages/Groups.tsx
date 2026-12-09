@@ -1,9 +1,9 @@
 import { signal, View } from "nsh";
-import { AlertDialog } from "nsh/base";
 import type { Group } from "../api/types";
 import { allGroups, deleteGroup, loadGroups, saveGroup, setGroupEnabled } from "../store";
 import { Button } from "../ui/Button";
 import { Card } from "../ui/Card";
+import { confirmDestructive } from "../ui/confirm";
 import { Empty } from "../ui/Empty";
 import { Page } from "../ui/Page";
 import { Switch } from "../ui/Switch";
@@ -28,15 +28,12 @@ const COLUMNS = {
 const localZoneOffset = () => -new Date().getTimezoneOffset();
 
 async function confirmDelete(group: Group) {
-  const { action } = await AlertDialog.show({
+  const confirmed = await confirmDestructive({
     title: `删除路由组“${group.alias}”？`,
     description: "别名立刻失效，发往它的请求返回 404。",
-    actions: [
-      { id: "cancel", label: "取消", role: "cancel" },
-      { id: "delete", label: "删除", role: "destructive" },
-    ],
+    confirmLabel: "删除",
   });
-  if (action === "delete") await deleteGroup(group.id);
+  if (confirmed) await deleteGroup(group.id);
 }
 
 export function Groups() {

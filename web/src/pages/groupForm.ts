@@ -12,7 +12,7 @@ import {
   zonedToUnix,
 } from "../utils/schedule";
 
-export const QUANTIZATIONS = ["fp32", "bf16", "fp16", "fp8", "mxfp8", "int8", "fp6", "fp4", "int4", "unknown"];
+export const QUANTIZATIONS = ["fp32", "bf16", "fp16", "fp8", "mxfp8", "int8", "fp6", "nvfp4", "mxfp4", "fp4", "int4", "unknown"];
 
 const DEFAULT_RATIO = "0.5";
 const DEFAULT_FAILOVER_TTFT_MS = "2500";

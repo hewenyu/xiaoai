@@ -4,7 +4,7 @@ import { blockProvider, clearCooldown, remainingNow } from "../store";
 import { Badge } from "../ui/Badge";
 import { Banner } from "../ui/Banner";
 import { Button } from "../ui/Button";
-import { Card } from "../ui/Card";
+import { Card, CardSection } from "../ui/Card";
 import { Disclosure } from "../ui/Disclosure";
 import { Empty } from "../ui/Empty";
 import { Table, TableBody, TableHeadRow, Td, Th, Tr } from "../ui/Table";
@@ -224,7 +224,7 @@ export function PoolCard(props: { pool: Pool; rejectedOpen: boolean; onRejectedO
         <Ladder pool={props.pool} />
       </If>
       <If when={props.pool.rejected.length > 0}>
-        <View class="border-t border-border">
+        <CardSection>
           <Disclosure
             label={`未入池节点（${props.pool.rejected.length}）`}
             open={props.rejectedOpen}
@@ -233,7 +233,7 @@ export function PoolCard(props: { pool: Pool; rejectedOpen: boolean; onRejectedO
           >
             <RejectedTable pool={props.pool} />
           </Disclosure>
-        </View>
+        </CardSection>
       </If>
     </Card>
   );

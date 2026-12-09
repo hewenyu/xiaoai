@@ -25,7 +25,7 @@ export interface ApiClient {
   listGroups(): Promise<Group[]>;
   createGroup(payload: GroupPayload): Promise<Group>;
   replaceGroup(id: number, payload: GroupPayload): Promise<Group>;
-  deleteGroup(id: number): Promise<void>;
+  deleteGroup(id: number): Promise<boolean>;
   blockProvider(groupId: number, provider: string): Promise<Group>;
   refresh(): Promise<RefreshSummary>;
   livePools(): Promise<LivePools>;
@@ -87,9 +87,7 @@ export function createClient(options: ClientOptions): ApiClient {
     listGroups: async () => (await call<{ groups: Group[] }>("GET", "/groups")).groups,
     createGroup: (payload) => call<Group>("POST", "/groups", payload),
     replaceGroup: (id, payload) => call<Group>("PUT", `/groups/${id}`, payload),
-    deleteGroup: async (id) => {
-      await call<{ deleted: boolean }>("DELETE", `/groups/${id}`);
-    },
+    deleteGroup: async (id) => (await call<{ deleted: boolean }>("DELETE", `/groups/${id}`)).deleted,
     blockProvider: (groupId, provider) => call<Group>("POST", `/groups/${groupId}/block-provider`, { provider }),
     refresh: () => call<RefreshSummary>("POST", "/refresh"),
     livePools: () => call<LivePools>("GET", "/pools/live"),

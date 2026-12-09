@@ -38,6 +38,7 @@ export function Dashboard() {
   const rejectedOpen = signal<Record<number, boolean>>({});
 
   effect(() => {
+    void refreshDashboard();
     const timer = setInterval(() => void refreshDashboard(), AUTO_REFRESH_MS);
     return () => clearInterval(timer);
   });

@@ -1,5 +1,10 @@
 import { type JSX, View } from "nsh";
 
+/** 卡片里与上方内容用一条细线隔开的一段。 */
+export function CardSection(props: { children: JSX.Element }) {
+  return <View class="border-t border-border">{props.children}</View>;
+}
+
 /**
  * 一块内容区域：卡片底色和一圈细边。`header` 是顶部的标题行。
  * `inset` 用于卡片或抽屉里面再分出的一小块（表单里的一行子表单、一段只读的读数）。

@@ -18,13 +18,15 @@ function parseUrl(text: string): URL | null {
 }
 
 /** 页面挂在 `/admin/` 下时取同源的 `/admin/api`，否则取本机联调地址。 */
-export function defaultApiBase(): string {
-  const page = parseUrl(UrlScheme.url() ?? "");
+export function apiBaseFor(pageUrl: string | null | undefined): string {
+  const page = parseUrl(pageUrl ?? "");
   if (page && /^https?:$/.test(page.protocol) && page.pathname.startsWith(ADMIN_MOUNT_PATH)) {
     return `${page.origin}${ADMIN_API_PATH}`;
   }
   return LOCAL_API_BASE;
 }
+
+export const defaultApiBase = () => apiBaseFor(UrlScheme.url());
 
 const auth = signal<AuthState>("locked");
 const authFailure = signal<string | null>(null);
@@ -95,21 +97,18 @@ function lock(reason: string | null) {
   });
 }
 
-function activeClient(): ApiClient {
-  if (!client) throw new ApiError(STATUS_UNAUTHORIZED, "unauthorized", "尚未登录");
-  return client;
-}
-
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
- * 执行一次管理 API 调用。`401` 时退回锁屏并返回 `undefined`；登出或重新登录之后才返回的结果
- * 也返回 `undefined`。其他错误原样抛出。
+ * 用当前会话的客户端执行一次管理 API 调用。没登录时不发请求；服务器回 `401` 时退回锁屏。
+ * 这两种情况，以及登出或重新登录之后才返回的结果和错误，都得到 `undefined`。其他错误原样抛出。
  */
 async function request<T>(task: (api: ApiClient) => Promise<T>): Promise<T | undefined> {
+  const api = client;
+  if (!api) return undefined;
   const startedIn = session;
   try {
-    const result = await task(activeClient());
+    const result = await task(api);
     return startedIn === session ? result : undefined;
   } catch (error) {
     if (startedIn !== session) return undefined;
@@ -122,10 +121,11 @@ async function request<T>(task: (api: ApiClient) => Promise<T>): Promise<T | und
 }
 
 async function reportFailure<T>(action: string, task: () => Promise<T>): Promise<T | undefined> {
+  const startedIn = session;
   try {
     return await task();
   } catch (error) {
-    notice.set(`${action}失败：${messageOf(error)}`);
+    if (startedIn === session) notice.set(`${action}失败：${messageOf(error)}`);
     return undefined;
   }
 }
@@ -161,7 +161,7 @@ export function payloadOf(group: Group): GroupPayload {
   };
 }
 
-/** 用 `GET /settings` 验证密码；通过后载入路由组和看板。 */
+/** 用 `GET /settings` 验证密码；通过后进入看板（看板自己载入数据），再载入路由组。 */
 export async function login(password: string, base: string) {
   const startedIn = ++session;
   const candidate = createClient({ baseUrl: base, password });
@@ -187,7 +187,7 @@ export async function login(password: string, base: string) {
     });
     return;
   }
-  await Promise.all([loadGroups(), refreshDashboard()]);
+  await loadGroups();
 }
 
 export function logout() {
@@ -211,27 +211,34 @@ export async function refreshDashboard() {
 /** `POST /refresh` 重新拉取 OpenRouter 端点，然后重新载入看板。 */
 export async function forceRefresh() {
   if (refreshing()) return;
+  const startedIn = session;
   refreshing.set(true);
   await reportFailure("强制刷新", async () => {
     const summary = await request((api) => api.refresh());
     reportRefreshError(summary?.refresh_error);
   });
+  if (startedIn !== session) return;
   await refreshDashboard();
+  if (startedIn !== session) return;
   refreshing.set(false);
 }
 
 export async function clearCooldown(key: string) {
+  const startedIn = session;
   await reportFailure("解除冷却", () => request((api) => api.clearCooldown(key)));
+  if (startedIn !== session) return;
   await refreshDashboard();
 }
 
 export async function blockProvider(groupId: number, provider: string) {
+  const startedIn = session;
   await reportFailure("拉黑供应商", async () => {
     const updated = await request((api) => api.blockProvider(groupId, provider));
-    if (!updated) return;
+    if (!updated || startedIn !== session) return;
     putGroup(updated);
     reportRefreshError(updated.refresh_error);
   });
+  if (startedIn !== session) return;
   await refreshDashboard();
 }
 
@@ -248,15 +255,17 @@ export async function loadGroups(): Promise<Group[] | undefined> {
  * 失败时列表回到服务器的状态。
  */
 export async function setGroupEnabled(id: number, enabled: boolean) {
+  const startedIn = session;
   groups.update((list) => list.map((item) => (item.id === id ? { ...item, enabled } : item)));
   try {
     const latest = (await request((api) => api.listGroups()))?.find((item) => item.id === id);
-    if (!latest) return;
+    if (!latest || startedIn !== session) return;
     const updated = await request((api) => api.replaceGroup(id, { ...payloadOf(latest), enabled }));
-    if (!updated) return;
+    if (!updated || startedIn !== session) return;
     putGroup(updated);
     reportRefreshError(updated.refresh_error);
   } catch (error) {
+    if (startedIn !== session) return;
     notice.set(`${enabled ? "启用" : "停用"}路由组失败：${messageOf(error)}`);
     await loadGroups();
   }
@@ -264,26 +273,29 @@ export async function setGroupEnabled(id: number, enabled: boolean) {
 
 /** 创建（`id` 为 `null`）或整体替换路由组。校验失败等错误抛给表单显示。 */
 export async function saveGroup(id: number | null, payload: GroupPayload): Promise<Group | undefined> {
+  const startedIn = session;
   const saved = await request((api) => (id === null ? api.createGroup(payload) : api.replaceGroup(id, payload)));
-  if (!saved) return undefined;
+  if (!saved || startedIn !== session) return undefined;
   putGroup(saved);
   reportRefreshError(saved.refresh_error);
   void refreshDashboard();
   return saved;
 }
 
+/** `DELETE /groups/{id}` 确认删掉之后才从列表里去掉。 */
 export async function deleteGroup(id: number) {
-  await reportFailure("删除路由组", async () => {
-    await request((api) => api.deleteGroup(id));
-    groups.update((list) => list.filter((item) => item.id !== id));
-  });
+  const startedIn = session;
+  const deleted = await reportFailure("删除路由组", () => request((api) => api.deleteGroup(id)));
+  if (!deleted || startedIn !== session) return;
+  groups.update((list) => list.filter((item) => item.id !== id));
   await refreshDashboard();
 }
 
 /** 保存全局设置。校验失败等错误抛给表单显示。 */
 export async function saveSettings(update: SettingsUpdate): Promise<Settings | undefined> {
+  const startedIn = session;
   const saved = await request((api) => api.updateSettings(update));
-  if (!saved) return undefined;
+  if (!saved || startedIn !== session) return undefined;
   settings.set(saved);
   void refreshDashboard();
   return saved;

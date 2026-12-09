@@ -25,9 +25,13 @@ function openConsole(backend: FakeBackend): Promise<App> {
 }
 
 async function signIn(app: App) {
+  await typePasswordAndLogIn(app);
+  await app.waitFor("id:pool-1");
+}
+
+async function typePasswordAndLogIn(app: App) {
   await app.type("label:管理密码", PASSWORD);
   await app.press("role:button[登录]");
-  await app.waitFor("id:pool-1");
 }
 
 async function openSection(app: App, tab: string, pageId: string) {
@@ -573,4 +577,150 @@ test("会话中途收到 401 退回锁屏；退出登录清掉已载入的数据
   const callsAfterLogout = backend.calls.length;
   await advance(app, backend, 12);
   expect(backend.calls.length).toBe(callsAfterLogout);
+});
+
+test("重新登录到数据还没返回的后端时，界面不留上一个会话的数据", async () => {
+  const backend = seededBackend();
+  const app = await openConsole(backend);
+  await signIn(app);
+  await app.press("role:button[退出登录]");
+  await app.waitFor("role:button[登录]");
+
+  backend.delayNext("GET", "/groups", 2000);
+  backend.delayNext("GET", "/pools/live", 2000);
+  backend.delayNext("GET", "/logs", 2000);
+  await typePasswordAndLogIn(app);
+  await app.waitFor("id:dashboard-page");
+  expect(app.texts()).toContain("正在载入看板…");
+  expect(app.texts()).not.toContain("sonnet-cheap");
+  expect(textAfter(app, "请求流水")).toBe("0 / 0 条，保留最近 200 条");
+
+  await app.waitFor("id:pool-1");
+  expect(textAfter(app, "请求流水")).toBe("3 / 3 条，保留最近 200 条");
+});
+
+test("强制刷新途中退出登录，晚到的响应不在锁屏上报鉴权失败", async () => {
+  const backend = seededBackend();
+  const app = await openConsole(backend);
+  await signIn(app);
+  backend.delayNext("POST", "/refresh", 2000);
+  await app.press("role:button[强制刷新]");
+  await app.press("role:button[退出登录]");
+  await app.waitFor("role:button[登录]");
+  const callsAfterLogout = backend.calls.length;
+
+  await app.wait(3000);
+  expect(app.shows("id:auth-error")).toBe(false);
+  expect(app.shows("role:button[登录]")).toBe(true);
+  expect(backend.calls.length).toBe(callsAfterLogout);
+});
+
+test("强制刷新途中退出又登录，晚到的响应不打断新的登录", async () => {
+  const backend = seededBackend();
+  const app = await openConsole(backend);
+  await signIn(app);
+  backend.delayNext("POST", "/refresh", 2000);
+  await app.press("role:button[强制刷新]");
+  await app.press("role:button[退出登录]");
+  await app.waitFor("role:button[登录]");
+
+  backend.delayNext("GET", "/settings", 4000);
+  await typePasswordAndLogIn(app);
+  await app.wait(3000);
+  expect(app.shows("id:auth-error")).toBe(false);
+  expect(app.shows("id:dashboard-page")).toBe(false);
+
+  await app.waitFor("id:pool-1");
+  expect(app.shows("id:auth-error")).toBe(false);
+  expect(app.enabled("role:button[强制刷新]")).toBe(true);
+});
+
+test("上一个会话的删除失败和看板快照晚到，不改新会话的路由组和看板", async () => {
+  const backend = seededBackend();
+  const app = await openConsole(backend);
+  await signIn(app);
+  backend.delayNext("GET", "/pools/live", 20_000, {
+    status: 200,
+    body: { compiled_at: null, next_wake_at: null, next_poll_at: null, poll_interval_sec: 60, now: null, pools: [], cooldowns: [] },
+  });
+  const loadsBefore = backend.callsTo("GET", "/pools/live").length;
+  await advance(app, backend, 5);
+  expect(backend.callsTo("GET", "/pools/live")).toHaveLength(loadsBefore + 1);
+
+  await openSection(app, "路由组规则", "groups-page");
+  backend.delayNext("DELETE", "/groups/1", 30_000, {
+    status: 500,
+    body: { error: { code: "internal", message: "数据库写入失败" } },
+  });
+  app.onDialog(() => "删除");
+  await app.press("label:删除 sonnet-cheap");
+  await app.press("role:button[退出登录]");
+  await signIn(app);
+
+  await app.wait(20_000);
+  expect(app.shows("id:pool-1")).toBe(true);
+  expect(app.texts()).not.toContain("还没有路由组");
+
+  await openSection(app, "路由组规则", "groups-page");
+  await app.wait(10_000);
+  expect(app.shows("id:group-1")).toBe(true);
+  expect(app.shows("id:notice")).toBe(false);
+  expect(backend.groups.map((group) => group.alias)).toEqual(["sonnet-cheap"]);
+});
+
+test("强制刷新在途时再按一次不重复发 /refresh", async () => {
+  const backend = seededBackend();
+  const app = await openConsole(backend);
+  await signIn(app);
+  backend.delayNext("POST", "/refresh", 2000);
+  await app.press("role:button[强制刷新]");
+  expect(app.enabled("role:button[强制刷新]")).toBe(false);
+  await app.press("role:button[强制刷新]").catch(() => {});
+  expect(backend.callsTo("POST", "/refresh")).toHaveLength(1);
+
+  await app.waitUntil(() => app.enabled("role:button[强制刷新]"));
+  expect(backend.callsTo("POST", "/refresh")).toHaveLength(1);
+});
+
+test("回到看板立刻刷新，只在看板上每 5 秒轮询", async () => {
+  const backend = seededBackend();
+  const app = await openConsole(backend);
+  await signIn(app);
+  const loads = () => [backend.callsTo("GET", "/pools/live").length, backend.callsTo("GET", "/logs").length];
+  expect(loads()).toEqual([1, 1]);
+
+  await advance(app, backend, 5);
+  expect(loads()).toEqual([2, 2]);
+
+  await openSection(app, "路由组规则", "groups-page");
+  await advance(app, backend, 10);
+  expect(loads()).toEqual([2, 2]);
+
+  backend.logs = [{ ...backend.logs[0], request_id: "req-5", outcome: "all_candidates_failed", status_code: 503 }, ...backend.logs];
+  await openSection(app, "实时看板", "dashboard-page");
+  await app.waitFor("503 all_candidates_failed", { timeout: 1000 });
+  expect(loads()).toEqual([3, 3]);
+});
+
+test("关窗倒计时按本机时钟走，不等下一次快照", async () => {
+  const backend = seededBackend();
+  const app = await openConsole(backend);
+  await signIn(app);
+  const closing = () => app.texts()[app.texts().indexOf("$0.2954 / $1.1605") + 1];
+  expect(closing()).toBe("1h 02m");
+
+  for (let poll = 0; poll < 12; poll += 1) backend.delayNext("GET", "/pools/live", 120_000);
+  await advance(app, backend, 60);
+  expect(closing()).toBe("1h 01m");
+});
+
+test("全局设置：轮询周期小于 5 秒时拦下，不发请求", async () => {
+  const backend = seededBackend();
+  const app = await openConsole(backend);
+  await signIn(app);
+  await openSection(app, "全局设置", "settings-page");
+  await retype(app, "label:轮询周期 poll_interval_sec", "2");
+  await app.press("role:button[保存设置]");
+  await app.waitFor("填 5 到 86400 之间的整数。");
+  expect(backend.callsTo("PUT", "/settings")).toEqual([]);
 });

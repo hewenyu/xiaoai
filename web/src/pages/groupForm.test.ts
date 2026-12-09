@@ -154,4 +154,21 @@ describe("路由组表单", () => {
     expect(errors["window-9001"]).toBe("至少勾选一天。");
     expect(utcWindowsOf(form)).toBeNull();
   });
+
+  test("模型 ID 必须是一段 author/slug，不含空白", () => {
+    const base = formOf(STORED, 0);
+    const rows = ["deepseek", "a/b/c", "a/ b"].map((modelId) => ({ ...newModelRow(), modelId }));
+    const errors = validateForm({ ...base, models: rows });
+    for (const row of rows) {
+      expect(errors[`model-${row.key}`]).toBe("模型 ID 写成 author/slug，如 deepseek/deepseek-chat。");
+    }
+  });
+
+  test("别名按 UTF-8 计不超过 128 字节，冷却时长不超过 86400 秒", () => {
+    const base = formOf(STORED, 0);
+    expect(validateForm({ ...base, alias: "路".repeat(42), cooldownSec: "86400" })).toEqual({});
+    const errors = validateForm({ ...base, alias: "路".repeat(43), cooldownSec: "86401" });
+    expect(errors.alias).toBe("别名不超过 128 字节。");
+    expect(errors.cooldownSec).toBe("填 0 到 86400 之间的整数。");
+  });
 });

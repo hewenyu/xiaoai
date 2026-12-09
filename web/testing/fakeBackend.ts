@@ -32,6 +32,12 @@ export interface RecordedCall {
   body: unknown;
 }
 
+interface Delay {
+  route: string;
+  ms: number;
+  response?: StubResponse;
+}
+
 const json = (status: number, body: unknown): StubResponse => ({ status, body });
 const failure = (status: number, code: string, message: string) => json(status, { error: { code, message } });
 
@@ -60,6 +66,7 @@ export class FakeBackend {
   /** 设为 `true` 后每个请求都返回 `401`，模拟管理密码被改掉。 */
   rejectEveryone = false;
   private nextId = 1;
+  private delays: Delay[] = [];
 
   constructor(nowMs: number, secondsToNextPoll: number) {
     this.nowMs = nowMs;
@@ -89,8 +96,16 @@ export class FakeBackend {
     return this.calls.filter((call) => call.method === method && call.path === path);
   }
 
+  /**
+   * 下一个 `method path` 请求（`path` 含查询串）在应用时钟上过 `ms` 毫秒才收到回应：
+   * 给了 `response` 就回它，否则按收到请求时的状态处理。
+   */
+  delayNext(method: string, path: string, ms: number, response?: StubResponse) {
+    this.delays.push({ route: `${method} ${path}`, ms, response });
+  }
+
   get routes(): Record<string, (request: StubRequest) => StubResponse> {
-    const handle = (request: StubRequest) => this.handle(request);
+    const handle = (request: StubRequest) => this.respond(request);
     return {
       [`GET ${API}/*`]: handle,
       [`POST ${API}/*`]: handle,
@@ -204,11 +219,19 @@ export class FakeBackend {
     return null;
   }
 
-  private handle(request: StubRequest): StubResponse {
+  private respond(request: StubRequest): StubResponse {
     const url = new URL(request.url);
-    const path = url.pathname.slice(new URL(API).pathname.length);
+    const path = `${url.pathname.slice(new URL(API).pathname.length)}${url.search}`;
     const body: unknown = request.body ? JSON.parse(request.body) : undefined;
-    this.calls.push({ method: request.method, path: `${path}${url.search}`, body });
+    this.calls.push({ method: request.method, path, body });
+    const at = this.delays.findIndex((item) => item.route === `${request.method} ${path}`);
+    if (at < 0) return this.handle(request, url, body);
+    const [delay] = this.delays.splice(at, 1);
+    return { ...(delay.response ?? this.handle(request, url, body)), delay: delay.ms };
+  }
+
+  private handle(request: StubRequest, url: URL, body: unknown): StubResponse {
+    const path = url.pathname.slice(new URL(API).pathname.length);
 
     if (this.rejectEveryone || request.headers.authorization !== `Bearer ${PASSWORD}`) {
       return failure(401, "unauthorized", "管理密码缺失或不正确");

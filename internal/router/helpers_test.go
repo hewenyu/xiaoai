@@ -149,6 +149,12 @@ func (s *stubSource) RouterConfig(context.Context) (GlobalConfig, []GroupConfig,
 	return s.global, slices.Clone(s.groups), nil
 }
 
+func (s *stubSource) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
 func (s *stubSource) update(fn func(*stubSource)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -21,7 +21,14 @@ const (
 	DefaultGraceBufferSec = 15
 	MaxGraceBufferSec     = 3600
 	MinPollIntervalSec    = 5
-	MaxDiscountRatioLimit = 2.0
+	MaxPollIntervalSec    = 86400
+	MaxStickyTTLSec       = 7 * 86400
+	MaxCooldownSec        = 86400
+	MaxFailoverTTFTMs     = 600_000
+	MaxDiscountRatioLimit = 1.0
+	MinFeeMultiplier      = 0.01
+	MaxFeeMultiplier      = 100.0
+	MaxUptimePercent      = 100.0
 
 	maxAliasLen = 128
 )
@@ -45,14 +52,28 @@ type GlobalConfig struct {
 
 func (g GlobalConfig) Validate() error {
 	switch {
-	case !(g.FeeMultiplier > 0) || math.IsInf(g.FeeMultiplier, 0):
-		return invalidf("fee_multiplier 必须大于 0，得到 %v", g.FeeMultiplier)
-	case g.PollIntervalSec < MinPollIntervalSec:
-		return invalidf("poll_interval_sec 不能小于 %d，得到 %d", MinPollIntervalSec, g.PollIntervalSec)
-	case g.StickyTTLSec < 0:
-		return invalidf("sticky_ttl_sec 不能为负，得到 %d", g.StickyTTLSec)
+	case !(g.FeeMultiplier >= MinFeeMultiplier && g.FeeMultiplier <= MaxFeeMultiplier):
+		return invalidf("fee_multiplier 必须在 %v 到 %v 之间，得到 %v", MinFeeMultiplier, MaxFeeMultiplier, g.FeeMultiplier)
+	case g.PollIntervalSec < MinPollIntervalSec || g.PollIntervalSec > MaxPollIntervalSec:
+		return invalidf("poll_interval_sec 必须在 %d 到 %d 之间，得到 %d", MinPollIntervalSec, MaxPollIntervalSec, g.PollIntervalSec)
+	case g.StickyTTLSec < 0 || g.StickyTTLSec > MaxStickyTTLSec:
+		return invalidf("sticky_ttl_sec 必须在 0 到 %d 之间，得到 %d", MaxStickyTTLSec, g.StickyTTLSec)
 	}
 	return nil
+}
+
+func (g GlobalConfig) pollInterval() time.Duration {
+	if g.PollIntervalSec < MinPollIntervalSec || g.PollIntervalSec > MaxPollIntervalSec {
+		return defaultPollInterval
+	}
+	return time.Duration(g.PollIntervalSec) * time.Second
+}
+
+func (g GlobalConfig) stickyTTL() time.Duration {
+	if g.StickyTTLSec < 0 || g.StickyTTLSec > MaxStickyTTLSec {
+		return 0
+	}
+	return time.Duration(g.StickyTTLSec) * time.Second
 }
 
 type ModelCandidate struct {
@@ -134,10 +155,10 @@ func (g GroupConfig) Validate() error {
 		return invalidf("baseline_completion_1m 必须大于 0，得到 %v", g.BaselineCompletion1M)
 	case !(g.MaxDiscountRatio > 0) || g.MaxDiscountRatio > MaxDiscountRatioLimit:
 		return invalidf("max_discount_ratio 必须在 (0, %v] 内，得到 %v", MaxDiscountRatioLimit, g.MaxDiscountRatio)
-	case g.FailoverTTFTMs <= 0:
-		return invalidf("failover_ttft_ms 必须大于 0，得到 %d", g.FailoverTTFTMs)
-	case g.CooldownSec < 0:
-		return invalidf("cooldown_sec 不能为负，得到 %d", g.CooldownSec)
+	case g.FailoverTTFTMs < 1 || g.FailoverTTFTMs > MaxFailoverTTFTMs:
+		return invalidf("failover_ttft_ms 必须在 1 到 %d 之间，得到 %d", MaxFailoverTTFTMs, g.FailoverTTFTMs)
+	case g.CooldownSec < 0 || g.CooldownSec > MaxCooldownSec:
+		return invalidf("cooldown_sec 必须在 0 到 %d 之间，得到 %d", MaxCooldownSec, g.CooldownSec)
 	case len(g.Models) == 0:
 		return invalidf("候选模型列表不能为空")
 	}
@@ -155,9 +176,23 @@ func (g GroupConfig) Validate() error {
 		seen[m.ModelID] = struct{}{}
 	}
 	f := g.Filters
-	if f.MinContextLength < 0 || f.MinUptime < 0 || f.MaxTTFTP90Ms < 0 || f.MinThroughputP90TPS < 0 ||
-		math.IsNaN(f.MinUptime) || math.IsNaN(f.MaxTTFTP90Ms) || math.IsNaN(f.MinThroughputP90TPS) {
-		return invalidf("filters 的阈值不能为负或 NaN")
+	if f.MinContextLength < 0 {
+		return invalidf("filters 的 min_context_length 不能为负，得到 %d", f.MinContextLength)
+	}
+	for _, threshold := range []struct {
+		name  string
+		value float64
+	}{
+		{"min_uptime", f.MinUptime},
+		{"max_ttft_p90_ms", f.MaxTTFTP90Ms},
+		{"min_throughput_p90_tps", f.MinThroughputP90TPS},
+	} {
+		if threshold.value < 0 || math.IsNaN(threshold.value) || math.IsInf(threshold.value, 0) {
+			return invalidf("filters 的 %s 必须是不为负的有限数，得到 %v", threshold.name, threshold.value)
+		}
+	}
+	if f.MinUptime > MaxUptimePercent {
+		return invalidf("filters 的 min_uptime 不能超过 %v，得到 %v", MaxUptimePercent, f.MinUptime)
 	}
 	if _, err := g.Schedule.compile(); err != nil {
 		return err

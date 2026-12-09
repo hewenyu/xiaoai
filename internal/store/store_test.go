@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -329,8 +330,13 @@ func TestUpdateSettingsRejectsInvalidPatchAtomically(t *testing.T) {
 		{"只有掩码", SettingsPatch{OpenRouterAPIKey: ptr("****")}, "****"},
 		{"fee_multiplier 为 0", SettingsPatch{FeeMultiplier: ptr(0.0), PollIntervalSec: ptr(30)}, "fee_multiplier"},
 		{"fee_multiplier 为负", SettingsPatch{FeeMultiplier: ptr(-1.0)}, "fee_multiplier"},
+		{"fee_multiplier 低于下限", SettingsPatch{FeeMultiplier: ptr(0.001)}, "fee_multiplier"},
+		{"fee_multiplier 高于上限", SettingsPatch{FeeMultiplier: ptr(100.5)}, "fee_multiplier"},
+		{"fee_multiplier 为 +Inf", SettingsPatch{FeeMultiplier: ptr(math.Inf(1))}, "fee_multiplier"},
 		{"poll_interval_sec 小于 5", SettingsPatch{StickyTTLSec: ptr(10), PollIntervalSec: ptr(4)}, "poll_interval_sec"},
+		{"poll_interval_sec 超过上限", SettingsPatch{PollIntervalSec: ptr(86401)}, "poll_interval_sec"},
 		{"sticky_ttl_sec 为负", SettingsPatch{AllowNullTelemetry: ptr(true), StickyTTLSec: ptr(-1)}, "sticky_ttl_sec"},
+		{"sticky_ttl_sec 超过上限", SettingsPatch{StickyTTLSec: ptr(604801)}, "sticky_ttl_sec"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -505,9 +511,17 @@ func TestGroupValidationOnWrite(t *testing.T) {
 		{"baseline_prompt_1m 为 0", func(g *router.GroupConfig) { g.BaselinePrompt1M = 0 }, "baseline_prompt_1m"},
 		{"baseline_completion_1m 为负", func(g *router.GroupConfig) { g.BaselineCompletion1M = -3 }, "baseline_completion_1m"},
 		{"max_discount_ratio 为 0", func(g *router.GroupConfig) { g.MaxDiscountRatio = 0 }, "max_discount_ratio"},
-		{"max_discount_ratio 大于 2", func(g *router.GroupConfig) { g.MaxDiscountRatio = 2.5 }, "max_discount_ratio"},
+		{"max_discount_ratio 为 1.5 倍原价", func(g *router.GroupConfig) { g.MaxDiscountRatio = 1.5 }, "max_discount_ratio"},
 		{"failover_ttft_ms 为 0", func(g *router.GroupConfig) { g.FailoverTTFTMs = 0 }, "failover_ttft_ms"},
+		{"failover_ttft_ms 超过上限", func(g *router.GroupConfig) { g.FailoverTTFTMs = 600_001 }, "failover_ttft_ms"},
 		{"cooldown_sec 为负", func(g *router.GroupConfig) { g.CooldownSec = -1 }, "cooldown_sec"},
+		{"cooldown_sec 超过上限", func(g *router.GroupConfig) { g.CooldownSec = 86401 }, "cooldown_sec"},
+		{"grace_buffer_sec 为 3601", func(g *router.GroupConfig) { g.Schedule.GraceBufferSec = ptr(3601) }, "grace_buffer_sec"},
+		{"min_uptime 为 +Inf", func(g *router.GroupConfig) { g.Filters.MinUptime = math.Inf(1) }, "min_uptime"},
+		{"min_uptime 超过 100", func(g *router.GroupConfig) { g.Filters.MinUptime = 100.5 }, "min_uptime"},
+		{"max_ttft_p90_ms 为 +Inf", func(g *router.GroupConfig) { g.Filters.MaxTTFTP90Ms = math.Inf(1) }, "max_ttft_p90_ms"},
+		{"min_throughput_p90_tps 为 +Inf", func(g *router.GroupConfig) { g.Filters.MinThroughputP90TPS = math.Inf(1) }, "min_throughput_p90_tps"},
+		{"min_throughput_p90_tps 为 NaN", func(g *router.GroupConfig) { g.Filters.MinThroughputP90TPS = math.NaN() }, "min_throughput_p90_tps"},
 		{"候选模型为空", func(g *router.GroupConfig) { g.Models = nil }, "候选模型"},
 		{"tier 小于 1", func(g *router.GroupConfig) { g.Models[0].Tier = 0 }, "tier"},
 	}
@@ -521,8 +535,8 @@ func TestGroupValidationOnWrite(t *testing.T) {
 			update := sampleGroup("existing")
 			update.ID = existing.ID
 			tc.mutate(&update)
-			if _, err := s.UpdateGroup(ctx, update); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("UpdateGroup 的错误 = %v，期望提到 %s", err, tc.want)
+			if _, err := s.UpdateGroup(ctx, update); err == nil || !strings.Contains(err.Error(), tc.want) || !errors.Is(err, router.ErrInvalidConfig) {
+				t.Errorf("UpdateGroup 的错误 = %v，期望提到 %s 的 ErrInvalidConfig", err, tc.want)
 			}
 		})
 	}
@@ -532,9 +546,10 @@ func TestGroupValidationOnWrite(t *testing.T) {
 	}
 
 	boundary := sampleGroup("boundary")
-	boundary.MaxDiscountRatio, boundary.CooldownSec = 2.0, 0
+	boundary.MaxDiscountRatio, boundary.CooldownSec, boundary.Filters.MinUptime = 1.0, 0, 100
+	boundary.Schedule.GraceBufferSec = ptr(3600)
 	if _, err := s.CreateGroup(ctx, boundary); err != nil {
-		t.Errorf("边界值 max_discount_ratio=2.0、cooldown_sec=0 被拒绝: %v", err)
+		t.Errorf("边界值 max_discount_ratio=1.0、cooldown_sec=0、min_uptime=100、grace_buffer_sec=3600 被拒绝: %v", err)
 	}
 }
 

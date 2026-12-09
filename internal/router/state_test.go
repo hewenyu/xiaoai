@@ -1,12 +1,16 @@
 package router
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/hewenyu/xiaoai/internal/openrouter"
@@ -121,7 +125,7 @@ func TestStickyYieldsWhenEndpointCoolsDownOrLeavesThePool(t *testing.T) {
 	req := RouteRequest{Model: "smart", SessionID: "sess-1"}
 	assertTags(t, h.selectTags(req), "p140", "p100", "p120", "p160")
 
-	h.router.MarkCooldown(stuck, 90*time.Second)
+	h.router.MarkCooldown(stuck, 90*time.Second, "ttft_timeout")
 	assertTags(t, h.selectTags(req), "p100", "p120", "p160")
 	h.clock.Advance(t, 89*time.Second)
 	assertTags(t, h.selectTags(req), "p100", "p120", "p160")
@@ -249,10 +253,11 @@ func TestCooldownPool(t *testing.T) {
 	if pool.IsCoolingDown(a, now) {
 		t.Error("空池里不应有冷却中的键")
 	}
-	pool.MarkCooldown(a, now, 90*time.Second)
-	pool.MarkCooldown(b, now, 30*time.Second)
-	pool.MarkCooldown(a, now.Add(10*time.Second), 20*time.Second)
-	pool.MarkCooldown(b, now, 0)
+	pool.MarkCooldown(a, now, 90*time.Second, "upstream_5xx")
+	pool.MarkCooldown(b, now, 20*time.Second, "ttft_timeout")
+	pool.MarkCooldown(a, now.Add(10*time.Second), 20*time.Second, "不延长冷却的标记不改原因")
+	pool.MarkCooldown(b, now.Add(5*time.Second), 25*time.Second, "throughput_below_sla")
+	pool.MarkCooldown(b, now, 0, "时长为 0 的标记被忽略")
 
 	if !pool.IsCoolingDown(a, now.Add(89*time.Second)) || pool.IsCoolingDown(a, now.Add(90*time.Second)) {
 		t.Error("a 应当冷却到第 90 秒整：较短的重复标记不能缩短冷却")
@@ -263,8 +268,8 @@ func TestCooldownPool(t *testing.T) {
 
 	got := pool.ListCooldowns(now.Add(10500 * time.Millisecond))
 	want := []CooldownEntry{
-		{Key: b, Until: now.Add(30 * time.Second), RemainingSec: 20},
-		{Key: a, Until: now.Add(90 * time.Second), RemainingSec: 80},
+		{Key: b, Until: now.Add(30 * time.Second), RemainingSec: 20, Reason: "throughput_below_sla"},
+		{Key: a, Until: now.Add(90 * time.Second), RemainingSec: 80, Reason: "upstream_5xx"},
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("ListCooldowns = %+v，期望 %+v", got, want)
@@ -283,12 +288,33 @@ func TestCooldownPool(t *testing.T) {
 		t.Error("清除后 a 不应再冷却")
 	}
 
-	pool.MarkCooldown("m/c|prov/c|fp8", now.Add(time.Hour), time.Second)
+	pool.MarkCooldown("m/c|prov/c|fp8", now.Add(time.Hour), time.Second, "")
 	pool.mu.RLock()
-	size := len(pool.until)
+	size := len(pool.entries)
 	pool.mu.RUnlock()
 	if size != 1 {
 		t.Errorf("写入时应当清掉已过期的键，池里还有 %d 个", size)
+	}
+}
+
+func TestCooldownReasonIsTruncatedAndDetached(t *testing.T) {
+	now := mustTime(start)
+	pool := NewCooldownPool()
+	key := EndpointKey("m/a|prov/a|fp8")
+	body := strings.Repeat("上游返回 502 ", 4096)
+	reason := body[:300]
+	pool.MarkCooldown(key, now, time.Minute, reason)
+
+	list := pool.ListCooldowns(now)
+	if len(list) != 1 {
+		t.Fatalf("ListCooldowns = %+v，期望 1 条", list)
+	}
+	got := list[0].Reason
+	if len(got) > maxAuditFieldLen || !utf8.ValidString(got) || !strings.HasPrefix(reason, got) || len(got) < maxAuditFieldLen-utf8.UTFMax {
+		t.Errorf("Reason 长 %d 字节（合法 UTF-8=%v），期望是不超过 %d 字节、不切断字符的前缀", len(got), utf8.ValidString(got), maxAuditFieldLen)
+	}
+	if unsafe.StringData(got) == unsafe.StringData(reason) {
+		t.Error("Reason 仍然引用调用方的底层数组，期望用 strings.Clone 复制")
 	}
 }
 
@@ -596,7 +622,7 @@ func TestActiveModelsAndLivePools(t *testing.T) {
 		t.Errorf("20:00 的 ActiveModels = %+v，期望只有 day", got)
 	}
 
-	h.router.MarkCooldown(keyOf(modelA, "mid", "fp8"), 45*time.Second)
+	h.router.MarkCooldown(keyOf(modelA, "mid", "fp8"), 45*time.Second, "ttft_timeout")
 	h.clock.Advance(t, 4500*time.Millisecond)
 	now = h.clock.Now()
 	view := h.router.LivePools(now)
@@ -607,11 +633,16 @@ func TestActiveModelsAndLivePools(t *testing.T) {
 		t.Errorf("NextWake = %v，期望 night 组开窗前 15 秒", view.NextWake)
 	}
 	aliases := make([]string, 0, len(view.Pools))
+	groupIDs := make([]int64, 0, len(view.Pools))
 	for _, pool := range view.Pools {
 		aliases = append(aliases, pool.Alias)
+		groupIDs = append(groupIDs, pool.GroupID)
 	}
 	if !slices.Equal(aliases, []string{"broken", "day", "night", "off"}) {
 		t.Fatalf("Pools 的顺序 = %v，期望按别名升序", aliases)
+	}
+	if !slices.Equal(groupIDs, []int64{4, 1, 2, 3}) {
+		t.Errorf("Pools 的 GroupID = %v，期望各路由组配置里的 ID [4 1 2 3]", groupIDs)
 	}
 
 	brokenPool, dayPool, nightPool, offPool := view.Pools[0], view.Pools[1], view.Pools[2], view.Pools[3]
@@ -636,7 +667,7 @@ func TestActiveModelsAndLivePools(t *testing.T) {
 
 	live, cooling := dayPool.Entries[0], dayPool.Entries[1]
 	c := live.Candidate
-	if live.Rank != 1 || c.ProviderTag != "cheap" || c.ModelID != modelA || c.Tier != 1 || c.Quantization != "fp16" || live.CoolingDown {
+	if live.Rank != 1 || c.ProviderTag != "cheap" || c.ModelID != modelA || c.Tier != 1 || c.Quantization != "fp16" || live.CoolingDown || live.CooldownReason != "" {
 		t.Errorf("第一顺位 = %+v", live)
 	}
 	approx := func(name string, got, want float64) {
@@ -656,22 +687,22 @@ func TestActiveModelsAndLivePools(t *testing.T) {
 	if live.ClosingInSec == nil || *live.ClosingInSec != wantClosing {
 		t.Errorf("ClosingInSec = %v，期望 %d（20:00:04.5 距 00:29:45 的秒数向上取整）", live.ClosingInSec, wantClosing)
 	}
-	if cooling.Rank != 0 || cooling.Candidate.ProviderTag != "mid" || !cooling.CoolingDown || cooling.CooldownRemainingSec != 41 {
-		t.Errorf("冷却中的条目 = %+v，期望 mid、Rank 0、剩余 41 秒", cooling)
+	if cooling.Rank != 0 || cooling.Candidate.ProviderTag != "mid" || !cooling.CoolingDown || cooling.CooldownRemainingSec != 41 || cooling.CooldownReason != "ttft_timeout" {
+		t.Errorf("冷却中的条目 = %+v，期望 mid、Rank 0、剩余 41 秒、原因 ttft_timeout", cooling)
 	}
 	if cooling.ClosingInSec != nil {
 		t.Errorf("没有 overrides 的端点 ClosingInSec = %d，期望 nil", *cooling.ClosingInSec)
 	}
 
 	cooldowns := h.router.ListCooldowns(now)
-	if len(cooldowns) != 1 || cooldowns[0].Key != keyOf(modelA, "mid", "fp8") || cooldowns[0].RemainingSec != 41 {
+	if len(cooldowns) != 1 || cooldowns[0].Key != keyOf(modelA, "mid", "fp8") || cooldowns[0].RemainingSec != 41 || cooldowns[0].Reason != "ttft_timeout" {
 		t.Errorf("ListCooldowns = %+v", cooldowns)
 	}
 	if !h.router.IsCoolingDown(keyOf(modelA, "mid", "fp8")) {
 		t.Error("IsCoolingDown(mid) 应为 true")
 	}
 
-	h.router.MarkCooldown(keyOf(modelA, "cheap", "fp16"), time.Minute)
+	h.router.MarkCooldown(keyOf(modelA, "cheap", "fp16"), time.Minute, "upstream_5xx")
 	if got := h.router.ActiveModels(h.clock.Now()); len(got) != 0 {
 		t.Errorf("候选全部冷却时 ActiveModels = %+v，期望为空", got)
 	}
@@ -712,15 +743,32 @@ func TestGroupConfigValidate(t *testing.T) {
 		{"baseline_prompt_1m 为 0", func(g *GroupConfig) { g.BaselinePrompt1M = 0 }, "baseline_prompt_1m"},
 		{"baseline_completion_1m 为负", func(g *GroupConfig) { g.BaselineCompletion1M = -1 }, "baseline_completion_1m"},
 		{"max_discount_ratio 为 0", func(g *GroupConfig) { g.MaxDiscountRatio = 0 }, "max_discount_ratio"},
-		{"max_discount_ratio 超过 2", func(g *GroupConfig) { g.MaxDiscountRatio = 2.0001 }, "max_discount_ratio"},
+		{"max_discount_ratio 超过 1", func(g *GroupConfig) { g.MaxDiscountRatio = 1.0001 }, "max_discount_ratio"},
+		{"max_discount_ratio 为 1.5 倍原价", func(g *GroupConfig) { g.MaxDiscountRatio = 1.5 }, "max_discount_ratio"},
+		{"max_discount_ratio 为 NaN", func(g *GroupConfig) { g.MaxDiscountRatio = math.NaN() }, "max_discount_ratio"},
 		{"failover_ttft_ms 为 0", func(g *GroupConfig) { g.FailoverTTFTMs = 0 }, "failover_ttft_ms"},
+		{"failover_ttft_ms 超过上限", func(g *GroupConfig) { g.FailoverTTFTMs = MaxFailoverTTFTMs + 1 }, "failover_ttft_ms"},
+		{"failover_ttft_ms 会让 time.Duration 溢出", func(g *GroupConfig) { g.FailoverTTFTMs = math.MaxInt }, "failover_ttft_ms"},
 		{"cooldown_sec 为负", func(g *GroupConfig) { g.CooldownSec = -1 }, "cooldown_sec"},
+		{"cooldown_sec 超过上限", func(g *GroupConfig) { g.CooldownSec = MaxCooldownSec + 1 }, "cooldown_sec"},
+		{"cooldown_sec 会让 time.Duration 溢出", func(g *GroupConfig) { g.CooldownSec = math.MaxInt }, "cooldown_sec"},
 		{"没有候选模型", func(g *GroupConfig) { g.Models = nil }, "候选模型"},
 		{"tier 为 0", func(g *GroupConfig) { g.Models = []ModelCandidate{{modelA, 0}} }, "tier"},
 		{"模型 ID 不是 author/slug", func(g *GroupConfig) { g.Models = []ModelCandidate{{"alpha", 1}} }, "author/slug"},
 		{"模型重复", func(g *GroupConfig) { g.Models = []ModelCandidate{{modelA, 1}, {modelA, 2}} }, "重复"},
-		{"阈值为负", func(g *GroupConfig) { g.Filters.MinUptime = -1 }, "filters"},
+		{"min_context_length 为负", func(g *GroupConfig) { g.Filters.MinContextLength = -1 }, "min_context_length"},
+		{"min_uptime 为负", func(g *GroupConfig) { g.Filters.MinUptime = -1 }, "min_uptime"},
+		{"min_uptime 为 NaN", func(g *GroupConfig) { g.Filters.MinUptime = math.NaN() }, "min_uptime"},
+		{"min_uptime 为 +Inf", func(g *GroupConfig) { g.Filters.MinUptime = math.Inf(1) }, "min_uptime"},
+		{"min_uptime 超过 100", func(g *GroupConfig) { g.Filters.MinUptime = 100.01 }, "min_uptime"},
+		{"max_ttft_p90_ms 为负", func(g *GroupConfig) { g.Filters.MaxTTFTP90Ms = -1 }, "max_ttft_p90_ms"},
+		{"max_ttft_p90_ms 为 NaN", func(g *GroupConfig) { g.Filters.MaxTTFTP90Ms = math.NaN() }, "max_ttft_p90_ms"},
+		{"max_ttft_p90_ms 为 +Inf", func(g *GroupConfig) { g.Filters.MaxTTFTP90Ms = math.Inf(1) }, "max_ttft_p90_ms"},
+		{"min_throughput_p90_tps 为负", func(g *GroupConfig) { g.Filters.MinThroughputP90TPS = -1 }, "min_throughput_p90_tps"},
+		{"min_throughput_p90_tps 为 NaN", func(g *GroupConfig) { g.Filters.MinThroughputP90TPS = math.NaN() }, "min_throughput_p90_tps"},
+		{"min_throughput_p90_tps 为 +Inf", func(g *GroupConfig) { g.Filters.MinThroughputP90TPS = math.Inf(1) }, "min_throughput_p90_tps"},
 		{"grace_buffer_sec 为负", func(g *GroupConfig) { g.Schedule.GraceBufferSec = ptr(-1) }, "grace_buffer_sec"},
+		{"grace_buffer_sec 为 3601", func(g *GroupConfig) { g.Schedule.GraceBufferSec = ptr(3601) }, "grace_buffer_sec"},
 		{"valid_from 不早于 valid_until", func(g *GroupConfig) { g.Schedule.ValidFrom, g.Schedule.ValidUntil = ptr(int64(20)), ptr(int64(20)) }, "valid_from"},
 		{"顶层窗口跨零点", func(g *GroupConfig) { g.Schedule.UTCStart, g.Schedule.UTCEnd = ptr(2200), ptr(200) }, "windows"},
 		{"子窗口是空集", func(g *GroupConfig) {
@@ -740,17 +788,23 @@ func TestGroupConfigValidate(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("错误 = %q，期望提到 %q", err, tc.want)
 			}
-			if !strings.Contains(err.Error(), ErrInvalidConfig.Error()) {
-				t.Errorf("错误 = %q，期望包住 ErrInvalidConfig", err)
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Errorf("错误 = %q，期望满足 errors.Is(err, ErrInvalidConfig)", err)
 			}
 		})
 	}
 
-	edge := valid
-	edge.MaxDiscountRatio, edge.CooldownSec = 2.0, 0
-	edge.Schedule = Schedule{UTCStart: ptr(2200), UTCEnd: ptr(0), GraceBufferSec: ptr(0)}
-	if err := edge.Validate(); err != nil {
-		t.Errorf("边界值配置被拒绝: %v", err)
+	lower := valid
+	lower.FailoverTTFTMs, lower.CooldownSec = 1, 0
+	lower.Schedule = Schedule{UTCStart: ptr(2200), UTCEnd: ptr(0), GraceBufferSec: ptr(0)}
+	upper := valid
+	upper.MaxDiscountRatio, upper.FailoverTTFTMs, upper.CooldownSec = 1.0, 600_000, 86400
+	upper.Filters.MinUptime = 100
+	upper.Schedule = Schedule{GraceBufferSec: ptr(3600)}
+	for name, edge := range map[string]GroupConfig{"下界": lower, "上界": upper} {
+		if err := edge.Validate(); err != nil {
+			t.Errorf("%s的边界值配置被拒绝: %v", name, err)
+		}
 	}
 }
 
@@ -765,22 +819,56 @@ func TestGlobalConfigValidate(t *testing.T) {
 	}{
 		{"fee_multiplier 为 0", func(g *GlobalConfig) { g.FeeMultiplier = 0 }, "fee_multiplier"},
 		{"fee_multiplier 为负", func(g *GlobalConfig) { g.FeeMultiplier = -1.055 }, "fee_multiplier"},
+		{"fee_multiplier 低于下限", func(g *GlobalConfig) { g.FeeMultiplier = 0.0099 }, "fee_multiplier"},
+		{"fee_multiplier 高于上限", func(g *GlobalConfig) { g.FeeMultiplier = 100.01 }, "fee_multiplier"},
+		{"fee_multiplier 小到让 K_in 溢出", func(g *GlobalConfig) { g.FeeMultiplier = math.SmallestNonzeroFloat64 }, "fee_multiplier"},
+		{"fee_multiplier 为 +Inf", func(g *GlobalConfig) { g.FeeMultiplier = math.Inf(1) }, "fee_multiplier"},
+		{"fee_multiplier 为 NaN", func(g *GlobalConfig) { g.FeeMultiplier = math.NaN() }, "fee_multiplier"},
 		{"poll_interval_sec 小于 5", func(g *GlobalConfig) { g.PollIntervalSec = 4 }, "poll_interval_sec"},
+		{"poll_interval_sec 超过上限", func(g *GlobalConfig) { g.PollIntervalSec = MaxPollIntervalSec + 1 }, "poll_interval_sec"},
+		{"poll_interval_sec 会让 time.Duration 溢出", func(g *GlobalConfig) { g.PollIntervalSec = math.MaxInt }, "poll_interval_sec"},
 		{"sticky_ttl_sec 为负", func(g *GlobalConfig) { g.StickyTTLSec = -1 }, "sticky_ttl_sec"},
+		{"sticky_ttl_sec 超过上限", func(g *GlobalConfig) { g.StickyTTLSec = MaxStickyTTLSec + 1 }, "sticky_ttl_sec"},
+		{"sticky_ttl_sec 会让 time.Duration 溢出", func(g *GlobalConfig) { g.StickyTTLSec = math.MaxInt }, "sticky_ttl_sec"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := baseGlobal()
 			tc.mutate(&g)
-			if err := g.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("错误 = %v，期望提到 %s", err, tc.want)
+			if err := g.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) || !errors.Is(err, ErrInvalidConfig) {
+				t.Errorf("错误 = %v，期望是提到 %s 的 ErrInvalidConfig", err, tc.want)
 			}
 		})
 	}
-	edge := baseGlobal()
-	edge.PollIntervalSec, edge.StickyTTLSec = 5, 0
-	if err := edge.Validate(); err != nil {
-		t.Errorf("边界值设置被拒绝: %v", err)
+	lower, upper := baseGlobal(), baseGlobal()
+	lower.FeeMultiplier, lower.PollIntervalSec, lower.StickyTTLSec = 0.01, 5, 0
+	upper.FeeMultiplier, upper.PollIntervalSec, upper.StickyTTLSec = 100, 86400, 604800
+	for name, edge := range map[string]GlobalConfig{"下界": lower, "上界": upper} {
+		if err := edge.Validate(); err != nil {
+			t.Errorf("%s的边界值设置被拒绝: %v", name, err)
+		}
+	}
+}
+
+func TestOutOfRangeDurationsNeverReachTimersOrSticky(t *testing.T) {
+	global := baseGlobal()
+	global.PollIntervalSec, global.StickyTTLSec = math.MaxInt, math.MaxInt
+	h := newHarness(t, start, global, baseGroup("smart", ModelCandidate{modelA, 1}))
+	h.fetcher.set(modelA, flat("p100", "fp16", 100))
+
+	if err := h.router.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if delays := h.clock.Delays(); !slices.Equal(delays, []time.Duration{defaultPollInterval}) {
+		t.Fatalf("定时器延迟 = %v，期望越界的 poll_interval_sec 退回默认的 %v", delays, defaultPollInterval)
+	}
+	h.clock.Advance(t, 3*defaultPollInterval)
+	if calls := h.fetcher.totalCalls(); calls != 4 {
+		t.Errorf("3 个默认轮询周期后拉取 %d 次，期望 4", calls)
+	}
+	h.router.BindSession("smart", "sess-1", keyOf(modelA, "p100", "fp16"))
+	if n := h.router.sticky.Len(); n != 0 {
+		t.Errorf("越界的 sticky_ttl_sec 写入了 %d 条 Sticky 记录，期望不写", n)
 	}
 }
 

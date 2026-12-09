@@ -1,6 +1,7 @@
 package openrouter
 
 import (
+	"encoding/json"
 	"math"
 	"slices"
 	"testing"
@@ -633,6 +634,49 @@ func TestComputeMaxPriceBlendedInvariantsWithFee(t *testing.T) {
 	assertBlendedInvariants(t, verdict.MaxPrice, onLine, budget, capIn, capOut)
 	if !near(verdict.MaxPrice.Prompt, onLine.Prompt1M) || !near(verdict.MaxPrice.Completion, onLine.Completion1M) {
 		t.Errorf("S = 0 时 max_price = %+v，期望等于裸价 %+v", verdict.MaxPrice, onLine)
+	}
+}
+
+func TestComputeMaxPriceRejectsOverflowingIntermediates(t *testing.T) {
+	const huge = math.MaxFloat64
+	cases := []struct {
+		name string
+		line RedLine
+		bare BarePrice
+	}{
+		{"K_in 和 K_out 溢出为 +Inf",
+			RedLine{BaselinePrompt1M: huge / 2, BaselineCompletion1M: huge / 2, MaxDiscountRatio: 1, FeeMultiplier: 0.01},
+			BarePrice{Prompt1M: 1e300, Completion1M: 1e300}},
+		{"只有 K_out 溢出为 +Inf",
+			RedLine{BaselinePrompt1M: 10, BaselineCompletion1M: huge / 2, MaxDiscountRatio: 1, FeeMultiplier: 0.01},
+			BarePrice{Prompt1M: 1, Completion1M: 1e300}},
+		{"B 溢出为 +Inf",
+			RedLine{BaselinePrompt1M: huge / 8, BaselineCompletion1M: huge / 8, MaxDiscountRatio: 1, FeeMultiplier: 0.5},
+			BarePrice{Prompt1M: 1e300, Completion1M: 1e300}},
+		{"含费成本溢出为 +Inf",
+			RedLine{BaselinePrompt1M: huge / 1000, BaselineCompletion1M: huge / 1000, MaxDiscountRatio: 1, FeeMultiplier: 100},
+			BarePrice{Prompt1M: huge / 2, Completion1M: 1}},
+		{"加权折数的分母溢出",
+			RedLine{BaselinePrompt1M: huge / 4, BaselineCompletion1M: huge / 4, MaxDiscountRatio: 0.01, FeeMultiplier: 100},
+			BarePrice{Prompt1M: 1, Completion1M: 1}},
+		{"K_in 下溢为 0",
+			RedLine{BaselinePrompt1M: math.SmallestNonzeroFloat64, BaselineCompletion1M: 30, MaxDiscountRatio: 0.5, FeeMultiplier: 100},
+			BarePrice{Prompt1M: math.SmallestNonzeroFloat64, Completion1M: 0.1}},
+	}
+	for _, tc := range cases {
+		for _, mode := range []PriceMode{PriceModeStrict, PriceModeBlended} {
+			t.Run(tc.name+"/"+string(mode), func(t *testing.T) {
+				line := tc.line
+				line.PriceMode = mode
+				verdict := ComputeMaxPrice(line, tc.bare)
+				if verdict != (PriceVerdict{}) {
+					t.Errorf("中间量溢出时应当返回零值，得到 %+v", verdict)
+				}
+				if _, err := json.Marshal(verdict.MaxPrice); err != nil {
+					t.Errorf("MaxPrice 无法编码成 JSON: %v", err)
+				}
+			})
+		}
 	}
 }
 

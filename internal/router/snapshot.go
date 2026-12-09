@@ -168,9 +168,6 @@ func compileGroup(now time.Time, global GlobalConfig, globalErr error, cfg Group
 	}
 	allowedQuants := quantSet(cfg.Filters.AllowedQuantizations)
 	g.toolsQuants = quantSet(cfg.Filters.ToolsQuantizations)
-	if len(g.toolsQuants) == 0 {
-		g.toolsQuants = allowedQuants
-	}
 	blocked := make(map[string]struct{}, len(cfg.BlockedProviders))
 	for _, slug := range cfg.BlockedProviders {
 		blocked[strings.ToLower(strings.TrimSpace(slug))] = struct{}{}

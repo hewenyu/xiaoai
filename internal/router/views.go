@@ -17,9 +17,11 @@ type PoolEntry struct {
 	ClosingInSec         *int
 	CoolingDown          bool
 	CooldownRemainingSec int
+	CooldownReason       string
 }
 
 type PoolView struct {
+	GroupID        int64
 	Alias          string
 	Protocol       Protocol
 	PriceMode      openrouter.PriceMode
@@ -51,7 +53,7 @@ func (r *Router) ActiveModels(now time.Time) []ActiveModel {
 			continue
 		}
 		for i := range g.candidates {
-			if _, cooling := r.cooldowns.remaining(g.candidates[i].Key, now); !cooling {
+			if !r.cooldowns.IsCoolingDown(g.candidates[i].Key, now) {
 				active = append(active, ActiveModel{Alias: alias, Protocol: g.config.Protocol})
 				break
 			}
@@ -73,6 +75,7 @@ func (r *Router) LivePools(now time.Time) LiveView {
 	for _, alias := range snap.aliases {
 		g := snap.groups[alias]
 		pool := PoolView{
+			GroupID:     g.config.ID,
 			Alias:       alias,
 			Protocol:    g.config.Protocol,
 			PriceMode:   g.config.PriceMode,
@@ -91,32 +94,34 @@ func (r *Router) LivePools(now time.Time) LiveView {
 }
 
 func (g *groupSnapshot) poolEntries(now time.Time, cooldowns *CooldownPool) []PoolEntry {
-	remaining := make(map[EndpointKey]time.Duration)
+	active := make(map[EndpointKey]cooldown)
 	var cooling []Candidate
 	for i := range g.candidates {
-		if left, ok := cooldowns.remaining(g.candidates[i].Key, now); ok {
-			remaining[g.candidates[i].Key] = left
+		if entry, ok := cooldowns.active(g.candidates[i].Key, now); ok {
+			active[g.candidates[i].Key] = entry
 			cooling = append(cooling, g.candidates[i])
 		}
 	}
-	live := g.ladder(now, RouteRequest{}, func(key EndpointKey) bool { return remaining[key] > 0 })
+	live := g.ladder(now, RouteRequest{}, func(key EndpointKey) bool {
+		_, ok := active[key]
+		return ok
+	})
 	entries := make([]PoolEntry, 0, len(live)+len(cooling))
 	for i, c := range live {
-		entries = append(entries, g.poolEntry(now, i+1, c, 0))
+		entries = append(entries, g.poolEntry(now, i+1, c))
 	}
 	for _, c := range clusterSort(cooling) {
-		entries = append(entries, g.poolEntry(now, 0, c, remaining[c.Key]))
+		entry := g.poolEntry(now, 0, c)
+		entry.CoolingDown = true
+		entry.CooldownRemainingSec = ceilSeconds(active[c.Key].until.Sub(now))
+		entry.CooldownReason = active[c.Key].reason
+		entries = append(entries, entry)
 	}
 	return entries
 }
 
-func (g *groupSnapshot) poolEntry(now time.Time, rank int, c Candidate, cooldown time.Duration) PoolEntry {
-	entry := PoolEntry{
-		Rank:                 rank,
-		Candidate:            c,
-		CoolingDown:          cooldown > 0,
-		CooldownRemainingSec: ceilSeconds(cooldown),
-	}
+func (g *groupSnapshot) poolEntry(now time.Time, rank int, c Candidate) PoolEntry {
+	entry := PoolEntry{Rank: rank, Candidate: c}
 	if c.hasHike {
 		closing := openrouter.ClosingInSec(c.hikeAt, now, g.schedule.grace)
 		entry.ClosingInSec = &closing

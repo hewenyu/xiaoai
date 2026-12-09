@@ -17,6 +17,8 @@ const (
 	fetchConcurrency    = 4
 )
 
+var errClosed = errors.New("路由器已经关闭")
+
 type Router struct {
 	source         ConfigSource
 	fetcher        EndpointFetcher
@@ -90,15 +92,18 @@ func (r *Router) Start(ctx context.Context) error {
 func (r *Router) armPoll() {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
-	if r.closed || r.pollCtx == nil {
+	if r.closed || r.pollCtx == nil || r.pollCtx.Err() != nil {
 		return
 	}
 	interval := defaultPollInterval
-	if snap := r.snapshot.Load(); snap != nil && snap.global.PollIntervalSec >= MinPollIntervalSec {
-		interval = time.Duration(snap.global.PollIntervalSec) * time.Second
+	if snap := r.snapshot.Load(); snap != nil {
+		interval = snap.global.pollInterval()
 	}
 	pollCtx := r.pollCtx
 	r.pollTimer = r.clock.AfterFunc(interval, func() {
+		if pollCtx.Err() != nil {
+			return
+		}
 		if err := r.Refresh(pollCtx); err != nil && pollCtx.Err() == nil {
 			r.onRefreshError(err)
 		}
@@ -127,34 +132,53 @@ func (r *Router) Close() {
 	defer r.refreshMu.Unlock()
 }
 
-func (r *Router) Refresh(ctx context.Context) error {
+func (r *Router) Refresh(ctx context.Context) error { return r.reload(ctx, false) }
+
+func (r *Router) Recompile(ctx context.Context) error { return r.reload(ctx, true) }
+
+func (r *Router) reload(ctx context.Context, reuseFetched bool) error {
 	r.refreshMu.Lock()
 	defer r.refreshMu.Unlock()
 
+	r.stateMu.Lock()
+	closed, cached := r.closed, r.endpoints
+	r.stateMu.Unlock()
+	if closed {
+		return errClosed
+	}
 	global, groups, err := r.source.RouterConfig(ctx)
 	if err != nil {
 		return fmt.Errorf("加载路由配置: %w", err)
 	}
 	models := candidateModels(groups)
-	fetched := r.fetchAll(ctx, global.OpenRouterAPIKey, models)
+	stale := models
+	if reuseFetched {
+		stale = slices.DeleteFunc(slices.Clone(models), func(modelID string) bool {
+			return !cached[modelID].fetchedAt.IsZero()
+		})
+	}
+	fetched := r.fetchAll(ctx, global.OpenRouterAPIKey, stale)
 
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	if r.closed {
-		return errors.New("路由器已经关闭")
+		return errClosed
 	}
 	now := r.clock.Now()
 	next := make(map[string]modelEndpoints, len(models))
+	for _, modelID := range models {
+		next[modelID] = cached[modelID]
+	}
 	var fetchErrs []error
-	for i, modelID := range models {
-		entry := r.endpoints[modelID]
+	for i, modelID := range stale {
 		if fetched[i].err != nil {
+			entry := next[modelID]
 			entry.err = fetched[i].err.Error()
+			next[modelID] = entry
 			fetchErrs = append(fetchErrs, fetched[i].err)
-		} else {
-			entry = modelEndpoints{endpoints: fetched[i].endpoints, fetchedAt: now}
+			continue
 		}
-		next[modelID] = entry
+		next[modelID] = modelEndpoints{endpoints: fetched[i].endpoints, fetchedAt: now}
 	}
 	r.global, r.groups, r.endpoints = global, groups, next
 	r.publishLocked(now)
@@ -227,11 +251,11 @@ func (r *Router) BindSession(groupAlias, sessionID string, key EndpointKey) {
 	if snap == nil {
 		return
 	}
-	r.sticky.Bind(groupAlias, sessionID, key, r.clock.Now(), time.Duration(snap.global.StickyTTLSec)*time.Second)
+	r.sticky.Bind(groupAlias, sessionID, key, r.clock.Now(), snap.global.stickyTTL())
 }
 
-func (r *Router) MarkCooldown(key EndpointKey, d time.Duration) {
-	r.cooldowns.MarkCooldown(key, r.clock.Now(), d)
+func (r *Router) MarkCooldown(key EndpointKey, d time.Duration, reason string) {
+	r.cooldowns.MarkCooldown(key, r.clock.Now(), d, reason)
 }
 
 func (r *Router) IsCoolingDown(key EndpointKey) bool {

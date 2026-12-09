@@ -38,14 +38,11 @@ type PriceVerdict struct {
 }
 
 func ComputeMaxPrice(line RedLine, bare BarePrice) PriceVerdict {
-	inputs := []float64{
+	if !allFinitePositive(
 		line.BaselinePrompt1M, line.BaselineCompletion1M, line.MaxDiscountRatio, line.FeeMultiplier,
 		bare.Prompt1M, bare.Completion1M,
-	}
-	for _, v := range inputs {
-		if !(v > 0) || math.IsInf(v, 0) {
-			return PriceVerdict{}
-		}
+	) {
+		return PriceVerdict{}
 	}
 	p0, c0 := bare.Prompt1M, bare.Completion1M
 	verdict := PriceVerdict{
@@ -58,6 +55,10 @@ func ComputeMaxPrice(line RedLine, bare BarePrice) PriceVerdict {
 
 	kIn := line.BaselinePrompt1M * line.MaxDiscountRatio / line.FeeMultiplier
 	kOut := line.BaselineCompletion1M * line.MaxDiscountRatio / line.FeeMultiplier
+	budget := BlendedPromptWeight*kIn + kOut
+	if !allFinitePositive(kIn, kOut, budget, verdict.WeightedRealCost1M, verdict.WeightedDiscountRatio) {
+		return PriceVerdict{}
+	}
 
 	var maxPrompt, maxCompletion float64
 	switch line.PriceMode {
@@ -67,7 +68,6 @@ func ComputeMaxPrice(line RedLine, bare BarePrice) PriceVerdict {
 		}
 		maxPrompt, maxCompletion = kIn, kOut
 	case PriceModeBlended:
-		budget := BlendedPromptWeight*kIn + kOut
 		capIn, capOut := blendedItemCapFactor*kIn, blendedItemCapFactor*kOut
 		if BlendedPromptWeight*p0+c0 > budget+priceEpsilon || p0 > capIn+priceEpsilon || c0 > capOut+priceEpsilon {
 			return verdict
@@ -79,11 +79,20 @@ func ComputeMaxPrice(line RedLine, bare BarePrice) PriceVerdict {
 	default:
 		return verdict
 	}
-	verdict.WithinRedLine = true
-	verdict.MaxPrice = MaxPrice{
-		Prompt:     math.Max(maxPrompt, p0),
-		Completion: math.Max(maxCompletion, c0),
-		Request:    0,
+	maxPrompt, maxCompletion = math.Max(maxPrompt, p0), math.Max(maxCompletion, c0)
+	if !allFinitePositive(maxPrompt, maxCompletion) {
+		return PriceVerdict{}
 	}
+	verdict.WithinRedLine = true
+	verdict.MaxPrice = MaxPrice{Prompt: maxPrompt, Completion: maxCompletion, Request: 0}
 	return verdict
+}
+
+func allFinitePositive(values ...float64) bool {
+	for _, v := range values {
+		if !(v > 0 && !math.IsInf(v, 0) && !math.IsNaN(v)) {
+			return false
+		}
+	}
+	return true
 }

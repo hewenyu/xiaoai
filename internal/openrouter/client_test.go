@@ -290,6 +290,35 @@ func TestListEndpointsReportsUpstreamFailures(t *testing.T) {
 	}
 }
 
+func TestListEndpointsRejectsBodiesOverEightMebibytes(t *testing.T) {
+	const limit = 8 << 20
+	const prefix, suffix = `{"data":{"endpoints":[{"tag":"acme/fp8"}]},"padding":"`, `"}`
+	body := func(size int) string {
+		return prefix + strings.Repeat("x", size-len(prefix)-len(suffix)) + suffix
+	}
+	const secret = "sk-or-very-secret"
+
+	srv, _, _ := fakeOpenRouter(t, http.StatusOK, body(limit))
+	client := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()))
+	endpoints, err := client.ListEndpoints(context.Background(), secret, "deepseek/deepseek-v3.2")
+	if err != nil || len(endpoints) != 1 {
+		t.Fatalf("正好 8 MiB 的响应应当解析成功，得到 %d 个端点，err=%v", len(endpoints), err)
+	}
+
+	srv, _, _ = fakeOpenRouter(t, http.StatusOK, body(limit+1))
+	client = NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()))
+	endpoints, err = client.ListEndpoints(context.Background(), secret, "deepseek/deepseek-v3.2")
+	if err == nil {
+		t.Fatalf("8 MiB 加 1 字节的响应没有返回错误，得到 %d 个端点", len(endpoints))
+	}
+	if !strings.Contains(err.Error(), "超过") || !strings.Contains(err.Error(), "deepseek/deepseek-v3.2") {
+		t.Errorf("错误 = %q，期望说明响应超过上限并带上模型 ID", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("错误信息泄露了密钥: %q", err)
+	}
+}
+
 func TestListEndpointsRejectsMalformedModelIDWithoutRequest(t *testing.T) {
 	srv, _, count := fakeOpenRouter(t, http.StatusOK, `{"data":{"endpoints":[]}}`)
 	client := NewClient(WithBaseURL(srv.URL), WithHTTPClient(srv.Client()))

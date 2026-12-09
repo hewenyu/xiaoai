@@ -33,10 +33,11 @@ type RouteRequest struct {
 }
 
 type Selection struct {
-	GroupAlias     string
-	FailoverTTFTMs int
-	CooldownSec    int
-	Candidates     []Candidate
+	GroupAlias          string
+	FailoverTTFTMs      int
+	CooldownSec         int
+	MinThroughputP90TPS float64
+	Candidates          []Candidate
 }
 
 func (r *Router) SelectCandidates(req RouteRequest) (Selection, error) {
@@ -66,10 +67,11 @@ func (r *Router) SelectCandidates(req RouteRequest) (Selection, error) {
 		promote(ladder, stuck)
 	}
 	return Selection{
-		GroupAlias:     g.config.Alias,
-		FailoverTTFTMs: g.config.FailoverTTFTMs,
-		CooldownSec:    g.config.CooldownSec,
-		Candidates:     ladder,
+		GroupAlias:          g.config.Alias,
+		FailoverTTFTMs:      g.config.FailoverTTFTMs,
+		CooldownSec:         g.config.CooldownSec,
+		MinThroughputP90TPS: g.config.Filters.MinThroughputP90TPS,
+		Candidates:          ladder,
 	}, nil
 }
 
@@ -100,7 +102,7 @@ func (g *groupSnapshot) admitForRequest(now time.Time, req RouteRequest, base *C
 	if base.MaxPromptTokens != nil && promptTokens > *base.MaxPromptTokens {
 		return Candidate{}, false
 	}
-	if base.ContextLength > 0 && promptTokens+outputTokens > base.ContextLength {
+	if base.ContextLength > 0 && (promptTokens > base.ContextLength || outputTokens > base.ContextLength-promptTokens) {
 		return Candidate{}, false
 	}
 	if req.HasTools || req.HasStructuredOutput {

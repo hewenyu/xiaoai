@@ -2,6 +2,7 @@ package router
 
 import (
 	"errors"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -190,7 +191,7 @@ func TestFilteredCheapestEndpointIsNotAGhostAnchor(t *testing.T) {
 	})
 	t.Run("100 进入冷却池：同样不当锚点", func(t *testing.T) {
 		h := newRouter(t)
-		h.router.MarkCooldown(keyOf(modelA, "p100-no-tools", "fp32"), 90*time.Second)
+		h.router.MarkCooldown(keyOf(modelA, "p100-no-tools", "fp32"), 90*time.Second, "upstream_5xx")
 		assertTags(t, h.selectTags(RouteRequest{Model: "smart"}), "p108", "p104")
 	})
 }
@@ -257,7 +258,33 @@ func TestContextOverflowDropsSmallContextEndpoint(t *testing.T) {
 	assertTags(t, h.selectTags(RouteRequest{Model: "smart", EstPromptTokens: 12000, MaxOutputTokens: 4001}), "roomy")
 }
 
-func TestToolsQuantizationsOverrideAllowedForToolRequests(t *testing.T) {
+func TestContextCheckDoesNotOverflowOnHugeTokenCounts(t *testing.T) {
+	h := newHarness(t, start, baseGlobal(), baseGroup("smart", ModelCandidate{modelA, 1}))
+	h.fetcher.set(modelA,
+		flat("roomy", "fp16", 100),
+		flat("unknown-context", "fp16", 110, func(ep *openrouter.Endpoint) { ep.ContextLength = 0 }),
+	)
+	h.refresh()
+
+	cases := []struct {
+		name string
+		req  RouteRequest
+	}{
+		{"MaxOutputTokens 为 math.MaxInt", RouteRequest{EstPromptTokens: 12000, MaxOutputTokens: math.MaxInt}},
+		{"两者都是 math.MaxInt", RouteRequest{EstPromptTokens: math.MaxInt, MaxOutputTokens: math.MaxInt}},
+		{"EstPromptTokens 为 math.MaxInt", RouteRequest{EstPromptTokens: math.MaxInt, MaxOutputTokens: 1}},
+		{"只有输出就超过 context_length", RouteRequest{MaxOutputTokens: 128001}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.req.Model = "smart"
+			assertTags(t, h.selectTags(tc.req), "unknown-context")
+		})
+	}
+	assertTags(t, h.selectTags(RouteRequest{Model: "smart", EstPromptTokens: 120000, MaxOutputTokens: 8000}), "roomy", "unknown-context")
+}
+
+func TestToolsQuantizationsNarrowAdmittedPrecisions(t *testing.T) {
 	endpoints := []openrouter.Endpoint{
 		flat("fp4", "fp4", 100),
 		flat("fp8", "fp8", 120),
@@ -272,8 +299,11 @@ func TestToolsQuantizationsOverrideAllowedForToolRequests(t *testing.T) {
 		{"tools_quantizations 只约束带工具的请求", nil, []string{"FP16"}, RouteRequest{}, []string{"fp4", "fp8", "fp16"}},
 		{"带工具时只留 tools_quantizations", nil, []string{"FP16"}, RouteRequest{HasTools: true}, []string{"fp16"}},
 		{"结构化输出同样受约束", nil, []string{"fp16", "fp8"}, RouteRequest{HasStructuredOutput: true}, []string{"fp8", "fp16"}},
-		{"没配 tools_quantizations 时沿用白名单", []string{"fp8", "fp16"}, nil, RouteRequest{HasTools: true}, []string{"fp8", "fp16"}},
+		{"没配 tools_quantizations 时入池的精度都可用", []string{"fp8", "fp16"}, nil, RouteRequest{HasTools: true}, []string{"fp8", "fp16"}},
 		{"两个都没配时不限精度", nil, nil, RouteRequest{HasTools: true}, []string{"fp4", "fp8", "fp16"}},
+		{"配了之后只留入池精度里的子集", []string{"fp8", "fp16"}, []string{"fp16"}, RouteRequest{HasTools: true}, []string{"fp16"}},
+		{"tools_quantizations 不能放回白名单外的精度", []string{"fp8", "fp16"}, []string{"fp4", "fp16"}, RouteRequest{HasTools: true}, []string{"fp16"}},
+		{"白名单照常约束不带工具的请求", []string{"fp8", "fp16"}, []string{"fp16"}, RouteRequest{}, []string{"fp8", "fp16"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -376,8 +406,8 @@ func TestSelectCandidatesRejectsUnroutableRequests(t *testing.T) {
 				return
 			}
 			assertTags(t, tagsOf(selection.Candidates), "p100")
-			if selection.GroupAlias != tc.req.Model || selection.FailoverTTFTMs != 2500 || selection.CooldownSec != 90 {
-				t.Errorf("Selection = %+v，期望带上路由组的别名、failover_ttft_ms 和 cooldown_sec", selection)
+			if selection.GroupAlias != tc.req.Model || selection.FailoverTTFTMs != 2500 || selection.CooldownSec != 90 || selection.MinThroughputP90TPS != 0 {
+				t.Errorf("Selection = %+v，期望带上路由组的别名、failover_ttft_ms、cooldown_sec 和未配置的吞吐阈值 0", selection)
 			}
 		})
 	}
@@ -388,6 +418,7 @@ func TestSelectedCandidateCarriesLockedPrice(t *testing.T) {
 	global.FeeMultiplier = 1.055
 	group := baseGroup("smart", ModelCandidate{modelA, 2})
 	group.BaselinePrompt1M, group.BaselineCompletion1M = 10, 30
+	group.Filters.MinThroughputP90TPS = 30
 	h := newHarness(t, start, global, group)
 	h.fetcher.set(modelA, endpoint("acme/fp8", "FP8", 2, 18))
 	h.refresh()
@@ -395,6 +426,9 @@ func TestSelectedCandidateCarriesLockedPrice(t *testing.T) {
 	selection, err := h.router.SelectCandidates(RouteRequest{Model: "smart", Protocol: ProtocolResponses})
 	if err != nil {
 		t.Fatalf("SelectCandidates: %v", err)
+	}
+	if selection.MinThroughputP90TPS != 30 {
+		t.Errorf("Selection.MinThroughputP90TPS = %v，期望路由组的 min_throughput_p90_tps 30", selection.MinThroughputP90TPS)
 	}
 	c := selection.Candidates[0]
 	if c.Key != "acme/alpha|acme/fp8|fp8" || c.ModelID != modelA || c.Tier != 2 || c.Quantization != "fp8" {

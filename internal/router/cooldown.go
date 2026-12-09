@@ -10,63 +10,74 @@ type CooldownEntry struct {
 	Key          EndpointKey
 	Until        time.Time
 	RemainingSec int
+	Reason       string
+}
+
+type cooldown struct {
+	until  time.Time
+	reason string
 }
 
 type CooldownPool struct {
-	mu    sync.RWMutex
-	until map[EndpointKey]time.Time
+	mu      sync.RWMutex
+	entries map[EndpointKey]cooldown
 }
 
 func NewCooldownPool() *CooldownPool {
-	return &CooldownPool{until: make(map[EndpointKey]time.Time)}
+	return &CooldownPool{entries: make(map[EndpointKey]cooldown)}
 }
 
-func (p *CooldownPool) MarkCooldown(key EndpointKey, now time.Time, d time.Duration) {
+func (p *CooldownPool) MarkCooldown(key EndpointKey, now time.Time, d time.Duration, reason string) {
 	if d <= 0 {
 		return
 	}
 	until := now.Add(d)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for k, expires := range p.until {
-		if !expires.After(now) {
-			delete(p.until, k)
+	for k, entry := range p.entries {
+		if !entry.until.After(now) {
+			delete(p.entries, k)
 		}
 	}
-	if until.After(p.until[key]) {
-		p.until[key] = until
+	if until.After(p.entries[key].until) {
+		p.entries[key] = cooldown{until: until, reason: detachedPrefix(reason, maxAuditFieldLen)}
 	}
 }
 
 func (p *CooldownPool) IsCoolingDown(key EndpointKey, now time.Time) bool {
-	_, cooling := p.remaining(key, now)
+	_, cooling := p.active(key, now)
 	return cooling
 }
 
-func (p *CooldownPool) remaining(key EndpointKey, now time.Time) (time.Duration, bool) {
+func (p *CooldownPool) active(key EndpointKey, now time.Time) (cooldown, bool) {
 	p.mu.RLock()
-	until, ok := p.until[key]
+	entry, ok := p.entries[key]
 	p.mu.RUnlock()
-	if !ok || !until.After(now) {
-		return 0, false
+	if !ok || !entry.until.After(now) {
+		return cooldown{}, false
 	}
-	return until.Sub(now), true
+	return entry, true
 }
 
 func (p *CooldownPool) ClearCooldown(key EndpointKey) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, ok := p.until[key]
-	delete(p.until, key)
+	_, ok := p.entries[key]
+	delete(p.entries, key)
 	return ok
 }
 
 func (p *CooldownPool) ListCooldowns(now time.Time) []CooldownEntry {
 	p.mu.RLock()
-	entries := make([]CooldownEntry, 0, len(p.until))
-	for key, until := range p.until {
-		if until.After(now) {
-			entries = append(entries, CooldownEntry{Key: key, Until: until, RemainingSec: ceilSeconds(until.Sub(now))})
+	entries := make([]CooldownEntry, 0, len(p.entries))
+	for key, entry := range p.entries {
+		if entry.until.After(now) {
+			entries = append(entries, CooldownEntry{
+				Key:          key,
+				Until:        entry.until,
+				RemainingSec: ceilSeconds(entry.until.Sub(now)),
+				Reason:       entry.reason,
+			})
 		}
 	}
 	p.mu.RUnlock()

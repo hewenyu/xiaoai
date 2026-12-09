@@ -3,9 +3,11 @@ package router
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -465,7 +467,7 @@ func TestConcurrentReadsDuringRecompile(t *testing.T) {
 				failures <- "Refresh: " + err.Error()
 				return
 			}
-			h.router.MarkCooldown(keyOf(modelA, "a2", "fp8"), time.Duration(i%3)*time.Second)
+			h.router.MarkCooldown(keyOf(modelA, "a2", "fp8"), time.Duration(i%3)*time.Second, "ttft_timeout")
 			h.router.ClearCooldown(keyOf(modelA, "a2", "fp8"))
 		}
 	}()
@@ -537,5 +539,354 @@ func TestPollReportsRefreshErrorsToHandler(t *testing.T) {
 	}
 	if _, err := r.SelectCandidates(RouteRequest{Model: "smart", Protocol: ProtocolMessages}); err != nil {
 		t.Errorf("轮询出错后仍应沿用上一轮的快照，得到 %v", err)
+	}
+}
+
+const quietWindow = 150 * time.Millisecond
+
+type gatedFetcher struct {
+	*stubFetcher
+	entered  chan string
+	release  chan struct{}
+	open     sync.Once
+	inFlight atomic.Int32
+	peak     atomic.Int32
+}
+
+func (f *gatedFetcher) ListEndpoints(ctx context.Context, apiKey, modelID string) ([]openrouter.Endpoint, error) {
+	n := f.inFlight.Add(1)
+	defer f.inFlight.Add(-1)
+	for peak := f.peak.Load(); n > peak && !f.peak.CompareAndSwap(peak, n); peak = f.peak.Load() {
+	}
+	f.entered <- modelID
+	<-f.release
+	return f.stubFetcher.ListEndpoints(ctx, apiKey, modelID)
+}
+
+func (f *gatedFetcher) unblock() { f.open.Do(func() { close(f.release) }) }
+
+func (f *gatedFetcher) awaitEntered(t *testing.T, n int) {
+	t.Helper()
+	for range n {
+		select {
+		case <-f.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("等不到 /endpoints 拉取开始")
+		}
+	}
+}
+
+func (f *gatedFetcher) assertNoneEntering(t *testing.T, format string, args ...any) {
+	t.Helper()
+	select {
+	case modelID := <-f.entered:
+		t.Fatalf("%s：%s 的拉取已经开始", fmt.Sprintf(format, args...), modelID)
+	case <-time.After(quietWindow):
+	}
+}
+
+func newGatedRouter(t *testing.T, groups ...GroupConfig) (*Router, *stubSource, *gatedFetcher) {
+	t.Helper()
+	source := &stubSource{global: baseGlobal(), groups: groups}
+	fetcher := &gatedFetcher{
+		stubFetcher: newStubFetcher(),
+		entered:     make(chan string, 256),
+		release:     make(chan struct{}),
+	}
+	r := New(source, fetcher, WithClock(newFakeClock(start)))
+	t.Cleanup(r.Close)
+	t.Cleanup(fetcher.unblock)
+	return r, source, fetcher
+}
+
+func TestConcurrentRefreshesRunOneAtATime(t *testing.T) {
+	r, source, fetcher := newGatedRouter(t, baseGroup("smart", ModelCandidate{modelA, 1}))
+	fetcher.set(modelA, flat("p100", "fp16", 100))
+
+	const callers = 3
+	results := make(chan error, callers)
+	for range callers {
+		go func() { results <- r.Refresh(context.Background()) }()
+	}
+	fetcher.awaitEntered(t, 1)
+	fetcher.assertNoneEntering(t, "第一批 Refresh 还卡在拉取里")
+	if calls := source.callCount(); calls != 1 {
+		t.Errorf("第一批 Refresh 在途时配置源被读了 %d 次，期望 1", calls)
+	}
+
+	fetcher.unblock()
+	for range callers {
+		if err := <-results; err != nil {
+			t.Errorf("Refresh: %v", err)
+		}
+	}
+	if peak := fetcher.peak.Load(); peak != 1 {
+		t.Errorf("同时在途的拉取最多 %d 个，期望 1：每批 Refresh 只有一个模型", peak)
+	}
+	if calls := source.callCount(); calls != callers {
+		t.Errorf("配置源被读了 %d 次，期望每批 Refresh 各 1 次共 %d 次", calls, callers)
+	}
+}
+
+func TestRecompileWaitsForInFlightRefresh(t *testing.T) {
+	r, source, fetcher := newGatedRouter(t, baseGroup("smart", ModelCandidate{modelA, 1}))
+	fetcher.set(modelA, flat("p100", "fp16", 100))
+
+	refreshed := make(chan error, 1)
+	go func() { refreshed <- r.Refresh(context.Background()) }()
+	fetcher.awaitEntered(t, 1)
+
+	recompiled := make(chan error, 1)
+	go func() { recompiled <- r.Recompile(context.Background()) }()
+	select {
+	case err := <-recompiled:
+		t.Fatalf("Refresh 还在途时 Recompile 就返回了（err=%v）", err)
+	case <-time.After(quietWindow):
+	}
+	if calls := source.callCount(); calls != 1 {
+		t.Errorf("Refresh 在途时配置源被读了 %d 次，期望 1", calls)
+	}
+
+	fetcher.unblock()
+	if err := <-refreshed; err != nil {
+		t.Errorf("Refresh: %v", err)
+	}
+	if err := <-recompiled; err != nil {
+		t.Errorf("Recompile: %v", err)
+	}
+	if calls := fetcher.totalCalls(); calls != 1 {
+		t.Errorf("/endpoints 被拉取 %d 次，期望排在后面的 Recompile 复用 Refresh 的结果", calls)
+	}
+}
+
+func TestCloseWaitsForInFlightRefresh(t *testing.T) {
+	r, source, fetcher := newGatedRouter(t, baseGroup("smart", ModelCandidate{modelA, 1}))
+	fetcher.set(modelA, flat("p100", "fp16", 100))
+
+	refreshed := make(chan error, 1)
+	go func() { refreshed <- r.Refresh(context.Background()) }()
+	fetcher.awaitEntered(t, 1)
+
+	closed := make(chan struct{})
+	go func() {
+		r.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Refresh 还在途时 Close 就返回了")
+	case <-time.After(quietWindow):
+	}
+
+	fetcher.unblock()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Refresh 结束后 Close 仍没有返回")
+	}
+	select {
+	case err := <-refreshed:
+		if !errors.Is(err, errClosed) {
+			t.Errorf("被 Close 打断的 Refresh 的错误 = %v，期望 errClosed", err)
+		}
+	default:
+		t.Fatal("Close 返回时在途的 Refresh 还没有结束")
+	}
+	if r.Snapshot() != nil {
+		t.Error("Close 之后在途的 Refresh 仍然发布了快照")
+	}
+
+	sourceCalls, fetchCalls := source.callCount(), fetcher.totalCalls()
+	for name, reload := range map[string]func(context.Context) error{"Refresh": r.Refresh, "Recompile": r.Recompile} {
+		if err := reload(context.Background()); !errors.Is(err, errClosed) {
+			t.Errorf("Close 之后 %s 的错误 = %v，期望 errClosed", name, err)
+		}
+	}
+	if got := source.callCount(); got != sourceCalls {
+		t.Errorf("Close 之后配置源又被读了 %d 次，期望 0", got-sourceCalls)
+	}
+	if got := fetcher.totalCalls(); got != fetchCalls {
+		t.Errorf("Close 之后 /endpoints 又被拉取了 %d 次，期望 0", got-fetchCalls)
+	}
+	fetcher.assertNoneEntering(t, "Close 之后")
+}
+
+func TestFetchConcurrencyIsCappedAtFour(t *testing.T) {
+	const models, wantConcurrency = 11, 4
+	candidates := make([]ModelCandidate, 0, models)
+	for i := range models {
+		candidates = append(candidates, ModelCandidate{fmt.Sprintf("acme/m%02d", i), 1})
+	}
+	r, _, fetcher := newGatedRouter(t, baseGroup("smart", candidates...))
+	for _, c := range candidates {
+		fetcher.set(c.ModelID, flat("p-"+c.ModelID, "fp16", 100))
+	}
+
+	refreshed := make(chan error, 1)
+	go func() { refreshed <- r.Refresh(context.Background()) }()
+	fetcher.awaitEntered(t, wantConcurrency)
+	fetcher.assertNoneEntering(t, "已有 %d 个拉取在途", wantConcurrency)
+	if inFlight := fetcher.inFlight.Load(); inFlight != wantConcurrency {
+		t.Errorf("在途的拉取 = %d 个，期望正好 %d", inFlight, wantConcurrency)
+	}
+
+	fetcher.unblock()
+	if err := <-refreshed; err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if peak := fetcher.peak.Load(); peak != wantConcurrency {
+		t.Errorf("同时在途的拉取最多 %d 个，期望 %d", peak, wantConcurrency)
+	}
+	if calls := fetcher.totalCalls(); calls != models {
+		t.Errorf("共拉取 %d 次，期望 %d 个模型各 1 次", calls, models)
+	}
+}
+
+func TestStartWithCancelledContextDoesNotArmPollTimer(t *testing.T) {
+	h := newHarness(t, start, baseGlobal(), baseGroup("smart", ModelCandidate{modelA, 1}))
+	h.fetcher.set(modelA, flat("p100", "fp16", 100))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_ = h.router.Start(ctx)
+	if active := h.clock.ActiveTimers(); active != 0 {
+		t.Fatalf("父 ctx 已取消，Start 仍然设了 %d 个定时器", active)
+	}
+	calls := h.fetcher.totalCalls()
+	h.clock.Advance(t, time.Hour)
+	if got := h.fetcher.totalCalls(); got != calls {
+		t.Errorf("父 ctx 已取消，一小时内仍轮询了 %d 次", got-calls)
+	}
+}
+
+func TestPollStopsWhenParentContextIsCancelled(t *testing.T) {
+	h := newHarness(t, start, baseGlobal(), baseGroup("smart", ModelCandidate{modelA, 1}))
+	h.fetcher.set(modelA, flat("p100", "fp16", 100))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := h.router.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	h.clock.Advance(t, time.Minute)
+	if calls := h.fetcher.totalCalls(); calls != 2 {
+		t.Fatalf("取消之前拉取 %d 次，期望 Start 和一次轮询共 2 次", calls)
+	}
+
+	cancel()
+	h.clock.Advance(t, time.Hour)
+	if calls := h.fetcher.totalCalls(); calls != 2 {
+		t.Errorf("父 ctx 取消后仍在轮询，累计拉取 %d 次", calls)
+	}
+	if active := h.clock.ActiveTimers(); active != 0 {
+		t.Errorf("父 ctx 取消后还有 %d 个定时器在等待", active)
+	}
+	if fired := h.clock.Fired(); fired != 2 {
+		t.Errorf("定时器共触发 %d 次，期望取消前后各 1 次", fired)
+	}
+}
+
+func TestRecompileAppliesConfigFromCachedEndpoints(t *testing.T) {
+	h := newHarness(t, "2026-12-09T08:00:00Z", baseGlobal(), baseGroup("smart", ModelCandidate{modelA, 1}))
+	h.fetcher.set(modelA, flat("cheap", "fp16", 100), flat("steady", "fp16", 150))
+	h.refresh()
+	assertTags(t, h.selectTags(RouteRequest{Model: "smart"}), "cheap", "steady")
+	if active := h.clock.ActiveTimers(); active != 0 {
+		t.Fatalf("没有时间窗时不应有边界定时器，得到 %d 个", active)
+	}
+
+	h.fetcher.set(modelA, flat("only-visible-after-a-fetch", "fp16", 50))
+	h.source.update(func(s *stubSource) {
+		s.groups[0].BlockedProviders = []string{"cheap"}
+		s.groups[0].Schedule = Schedule{UTCStart: ptr(700), UTCEnd: ptr(1700)}
+	})
+	h.clock.Advance(t, time.Second)
+	if err := h.router.Recompile(context.Background()); err != nil {
+		t.Fatalf("Recompile: %v", err)
+	}
+
+	assertTags(t, h.selectTags(RouteRequest{Model: "smart"}), "steady")
+	if calls := h.fetcher.totalCalls(); calls != 1 {
+		t.Errorf("Recompile 之后 /endpoints 共被拉取 %d 次，期望仍是 Refresh 的 1 次", calls)
+	}
+	if calls := h.source.callCount(); calls != 2 {
+		t.Errorf("配置源被读了 %d 次，期望 Refresh 和 Recompile 各 1 次", calls)
+	}
+	snap := h.router.Snapshot()
+	if got := snap.CompiledAt().UTC().Format(time.RFC3339); got != "2026-12-09T08:00:01Z" {
+		t.Errorf("快照的编译时刻 = %s，期望 Recompile 的时刻", got)
+	}
+	wake, ok := snap.NextWake()
+	if !ok || wake.UTC().Format(time.RFC3339) != "2026-12-09T16:59:45Z" || h.clock.ActiveTimers() != 1 {
+		t.Errorf("下一个唤醒点 = %v（有=%v），等待中的定时器 %d 个，期望按新时间窗重设到 16:59:45", wake, ok, h.clock.ActiveTimers())
+	}
+	rejected := h.router.LivePools(h.clock.Now()).Pools[0].Rejected
+	if len(rejected) != 1 || rejected[0].ProviderTag != "cheap" || rejected[0].Reason != ReasonBlockedProvider {
+		t.Errorf("淘汰记录 = %+v，期望 cheap 因 blocked_provider 出池", rejected)
+	}
+}
+
+func TestRecompileFetchesOnlyModelsNeverFetched(t *testing.T) {
+	h := newHarness(t, start, baseGlobal(), baseGroup("smart", ModelCandidate{modelA, 1}))
+	h.fetcher.set(modelA, flat("a", "fp16", 100))
+	h.fetcher.set(modelB, flat("b", "fp16", 120))
+	h.refresh()
+
+	h.source.update(func(s *stubSource) {
+		s.groups[0].Models = []ModelCandidate{{modelA, 1}, {modelB, 1}}
+	})
+	h.fetcher.fail(modelB, errors.New("upstream 502"))
+	err := h.router.Recompile(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "upstream 502") {
+		t.Fatalf("Recompile 的错误 = %v，期望带上新增模型的拉取失败", err)
+	}
+	assertTags(t, h.selectTags(RouteRequest{Model: "smart"}), "a")
+	pool := h.router.LivePools(h.clock.Now()).Pools[0]
+	if len(pool.FetchErrors) != 1 || pool.FetchErrors[0].ModelID != modelB {
+		t.Errorf("FetchErrors = %+v，期望记录 %s 的失败", pool.FetchErrors, modelB)
+	}
+
+	h.fetcher.fail(modelB, nil)
+	if err := h.router.Recompile(context.Background()); err != nil {
+		t.Fatalf("Recompile: %v", err)
+	}
+	assertTags(t, h.selectTags(RouteRequest{Model: "smart"}), "a", "b")
+	if err := h.router.Recompile(context.Background()); err != nil {
+		t.Fatalf("Recompile: %v", err)
+	}
+	if h.fetcher.calls[modelA] != 1 || h.fetcher.calls[modelB] != 2 {
+		t.Errorf("拉取次数 = %v，期望 %s 只在 Refresh 拉取 1 次，%s 失败 1 次、成功 1 次后不再拉取", h.fetcher.calls, modelA, modelB)
+	}
+	if pool := h.router.LivePools(h.clock.Now()).Pools[0]; len(pool.FetchErrors) != 0 {
+		t.Errorf("恢复后 FetchErrors = %+v，期望为空", pool.FetchErrors)
+	}
+}
+
+func TestRecompileKeepsSnapshotWhenConfigSourceFails(t *testing.T) {
+	h := newHarness(t, start, baseGlobal(), baseGroup("smart", ModelCandidate{modelA, 1}))
+	h.fetcher.set(modelA, flat("p100", "fp16", 100))
+	h.refresh()
+	before := h.router.Snapshot()
+
+	h.source.update(func(s *stubSource) { s.err = errors.New("database is locked") })
+	err := h.router.Recompile(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "database is locked") {
+		t.Fatalf("Recompile 的错误 = %v，期望包住配置源的错误", err)
+	}
+	if h.router.Snapshot() != before {
+		t.Error("配置加载失败时快照被替换了")
+	}
+}
+
+func TestRecompileBeforeFirstRefreshFetchesEveryModel(t *testing.T) {
+	h := newHarness(t, start, baseGlobal(), baseGroup("smart", ModelCandidate{modelA, 1}, ModelCandidate{modelB, 1}))
+	h.fetcher.set(modelA, flat("a", "fp16", 100))
+	h.fetcher.set(modelB, flat("b", "fp16", 120))
+	if err := h.router.Recompile(context.Background()); err != nil {
+		t.Fatalf("Recompile: %v", err)
+	}
+	assertTags(t, h.selectTags(RouteRequest{Model: "smart"}), "a", "b")
+	if h.fetcher.calls[modelA] != 1 || h.fetcher.calls[modelB] != 1 {
+		t.Errorf("拉取次数 = %v，期望两个模型各 1 次", h.fetcher.calls)
 	}
 }

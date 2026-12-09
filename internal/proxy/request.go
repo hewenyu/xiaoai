@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/hewenyu/xiaoai/internal/config"
 	"github.com/hewenyu/xiaoai/internal/openrouter"
 	"github.com/hewenyu/xiaoai/internal/router"
 )
@@ -80,7 +81,7 @@ func parseInbound(w wire, header http.Header, body []byte) (*inboundRequest, err
 }
 
 func tokenCount(raw json.RawMessage) (int, error) {
-	if absentJSON(raw) {
+	if literal := bytes.TrimSpace(raw); len(literal) == 0 || string(literal) == jsonNull {
 		return 0, nil
 	}
 	var v float64
@@ -289,7 +290,7 @@ func upstreamHeader(in http.Header, apiKey string) http.Header {
 		out[canonical] = append(out[canonical], values...)
 	}
 	out.Set(headerContentType, contentTypeJSON)
-	out.Set(headerAuthorization, bearerPrefix+apiKey)
+	out.Set(headerAuthorization, config.BearerHeader(apiKey))
 	return out
 }
 

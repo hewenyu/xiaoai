@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"slices"
 )
@@ -52,6 +53,28 @@ func isBlankLine(line []byte) bool {
 	return string(line) == "\n" || string(line) == "\r\n"
 }
 
+type splitFrame struct {
+	open      bool
+	abandoned bool
+	buf       []byte
+}
+
+func (s *splitFrame) add(chunk []byte, complete bool) (frame []byte, whole bool) {
+	if !s.abandoned && len(s.buf)+len(chunk) > maxUpstreamBodyBytes {
+		s.abandoned, s.buf = true, nil
+	}
+	if !s.abandoned {
+		s.buf = append(s.buf, chunk...)
+	}
+	if !complete {
+		s.open = true
+		return nil, false
+	}
+	frame, whole = s.buf, !s.abandoned
+	*s = splitFrame{}
+	return frame, whole
+}
+
 type eventProbe struct {
 	Type    string          `json:"type"`
 	Status  string          `json:"status"`
@@ -75,10 +98,11 @@ func (p eventProbe) reportsFailure() bool {
 }
 
 type frameInfo struct {
-	event    string
-	data     []byte
-	hasField bool
-	probe    eventProbe
+	event     string
+	data      []byte
+	hasField  bool
+	malformed bool
+	probe     eventProbe
 }
 
 func decodeFrame(frame []byte) frameInfo {
@@ -107,12 +131,18 @@ func decodeFrame(frame []byte) frameInfo {
 		info.hasField = true
 	}
 	if len(info.data) > 0 {
-		_ = json.Unmarshal(info.data, &info.probe)
+		err := json.Unmarshal(info.data, &info.probe)
+		var mistyped *json.UnmarshalTypeError
+		info.malformed = err != nil && !errors.As(err, &mistyped) && !info.done()
 	}
 	if info.event == "" {
 		info.event = info.probe.Type
 	}
 	return info
+}
+
+func (info frameInfo) done() bool {
+	return string(bytes.TrimSpace(info.data)) == sseDone
 }
 
 func (info frameInfo) droppable() bool {
@@ -123,8 +153,7 @@ func (info frameInfo) role(w wire, sawMessageStart *bool) frameRole {
 	switch {
 	case info.droppable():
 		return roleDrop
-	case info.event == eventError, info.event == eventResponseFailed, info.probe.reportsFailure(),
-		string(bytes.TrimSpace(info.data)) == sseDone:
+	case info.event == eventError, info.event == eventResponseFailed, info.probe.reportsFailure(), info.done():
 		return roleFailure
 	}
 	return w.frameRole(info.event, sawMessageStart)
@@ -144,10 +173,13 @@ type streamStats struct {
 }
 
 func (s *streamStats) observe(w wire, info frameInfo) {
+	if info.malformed {
+		return
+	}
 	s.dataBytes += len(info.data)
 	s.absorb(info.probe.Usage)
 	if info.probe.Message != nil {
-		s.absorb(info.probe.Message.Usage)
+		s.absorbInput(info.probe.Message.Usage)
 	}
 	if info.probe.Response != nil {
 		s.absorb(info.probe.Response.Usage)
@@ -158,16 +190,20 @@ func (s *streamStats) observe(w wire, info frameInfo) {
 }
 
 func (s *streamStats) absorb(raw json.RawMessage) {
+	if usage := s.absorbInput(raw); usage.OutputTokens != nil && *usage.OutputTokens >= 0 {
+		s.outputTokens, s.hasOutput = int(*usage.OutputTokens), true
+	}
+}
+
+func (s *streamStats) absorbInput(raw json.RawMessage) usageCounts {
 	var usage usageCounts
 	if len(raw) == 0 || json.Unmarshal(raw, &usage) != nil {
-		return
+		return usageCounts{}
 	}
 	if usage.InputTokens != nil && *usage.InputTokens >= 0 {
 		s.inputTokens = int(*usage.InputTokens)
 	}
-	if usage.OutputTokens != nil && *usage.OutputTokens >= 0 {
-		s.outputTokens, s.hasOutput = int(*usage.OutputTokens), true
-	}
+	return usage
 }
 
 func (s *streamStats) generatedTokens() int {

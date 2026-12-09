@@ -8,12 +8,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/hewenyu/xiaoai/internal/config"
+	"github.com/hewenyu/xiaoai/internal/openrouter"
+	"github.com/hewenyu/xiaoai/internal/router"
+	"github.com/hewenyu/xiaoai/internal/store"
 )
 
 const (
@@ -40,15 +44,25 @@ const (
 type fakeOpenRouter struct {
 	srv *httptest.Server
 
-	mu      sync.Mutex
-	headers []http.Header
-	bodies  [][]byte
+	mu              sync.Mutex
+	headers         []http.Header
+	bodies          [][]byte
+	endpointFetches int
+	endpointsDown   bool
 }
 
 func newFakeOpenRouter(t *testing.T) *fakeOpenRouter {
 	f := &fakeOpenRouter{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/models/acme/alpha/endpoints", func(w http.ResponseWriter, _ *http.Request) {
+		f.mu.Lock()
+		f.endpointFetches++
+		down := f.endpointsDown
+		f.mu.Unlock()
+		if down {
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, endpointsJSON)
 	})
@@ -70,6 +84,18 @@ func (f *fakeOpenRouter) calls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.headers)
+}
+
+func (f *fakeOpenRouter) fetches() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.endpointFetches
+}
+
+func (f *fakeOpenRouter) setEndpointsDown(down bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.endpointsDown = down
 }
 
 func (f *fakeOpenRouter) first() (http.Header, []byte) {
@@ -114,14 +140,104 @@ func (c client) expect(status int, method, path, body string, headers ...string)
 	return res, payload
 }
 
+type steppedTimer struct {
+	clock  *steppedClock
+	due    time.Time
+	fn     func()
+	active bool
+}
+
+func (t *steppedTimer) Stop() bool {
+	t.clock.mu.Lock()
+	defer t.clock.mu.Unlock()
+	wasActive := t.active
+	t.active = false
+	return wasActive
+}
+
+type steppedClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	timers []*steppedTimer
+}
+
+func newSteppedClock() *steppedClock {
+	return &steppedClock{now: time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *steppedClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *steppedClock) AfterFunc(d time.Duration, f func()) router.Timer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	timer := &steppedTimer{clock: c, due: c.now.Add(d), fn: f, active: true}
+	c.timers = append(c.timers, timer)
+	return timer
+}
+
+func (c *steppedClock) advance(d time.Duration) {
+	c.mu.Lock()
+	target := c.now.Add(d)
+	for {
+		c.timers = slices.DeleteFunc(c.timers, func(timer *steppedTimer) bool { return !timer.active })
+		var next *steppedTimer
+		for _, timer := range c.timers {
+			if !timer.due.After(target) && (next == nil || timer.due.Before(next.due)) {
+				next = timer
+			}
+		}
+		if next == nil {
+			break
+		}
+		next.active = false
+		c.now = next.due
+		c.mu.Unlock()
+		next.fn()
+		c.mu.Lock()
+	}
+	c.now = target
+	c.mu.Unlock()
+}
+
+func seedGroupAndKey(t *testing.T, dbPath string) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("打开数据库: %v", err)
+	}
+	defer st.Close()
+	key, fee := testUpstreamKey, 1.0
+	if _, err := st.UpdateSettings(ctx, store.SettingsPatch{OpenRouterAPIKey: &key, FeeMultiplier: &fee}); err != nil {
+		t.Fatalf("写入设置: %v", err)
+	}
+	if _, err := st.CreateGroup(ctx, router.GroupConfig{
+		Alias: "sonnet-cheap", Protocol: router.ProtocolBoth, Enabled: true,
+		BaselinePrompt1M: 100, BaselineCompletion1M: 100, MaxDiscountRatio: 0.5,
+		PriceMode: openrouter.PriceModeStrict, FailoverTTFTMs: 2500, CooldownSec: 90,
+		Models: []router.ModelCandidate{{ModelID: "acme/alpha", Tier: 1}},
+	}); err != nil {
+		t.Fatalf("写入路由组: %v", err)
+	}
+}
+
 func startApp(t *testing.T, upstream *fakeOpenRouter) (*app, client) {
 	t.Helper()
+	return startAppAt(t, upstream, filepath.Join(t.TempDir(), "arbiter.db"), router.SystemClock())
+}
+
+func startAppAt(t *testing.T, upstream *fakeOpenRouter, dbPath string, clock router.Clock) (*app, client) {
+	t.Helper()
 	cfg := config.Config{
-		DBPath:         filepath.Join(t.TempDir(), "arbiter.db"),
+		DBPath:         dbPath,
 		InternalAPIKey: testInternalKey,
 		AdminPassword:  testAdminPass,
 	}
-	a, err := newApp(context.Background(), cfg, upstream.srv.URL)
+	a, err := newApp(context.Background(), cfg, upstream.srv.URL, clock)
 	if err != nil {
 		t.Fatalf("newApp: %v", err)
 	}
@@ -253,10 +369,96 @@ func TestFullAssemblyFromEmptyDatabaseToProxiedStream(t *testing.T) {
 	}
 }
 
+func TestBackgroundPollRefetchesEndpointsOnInterval(t *testing.T) {
+	upstream := newFakeOpenRouter(t)
+	dbPath := filepath.Join(t.TempDir(), "arbiter.db")
+	seedGroupAndKey(t, dbPath)
+	clock := newSteppedClock()
+	started := clock.Now()
+	a, c := startAppAt(t, upstream, dbPath, clock)
+	admin := []string{"Authorization", "Bearer " + testAdminPass}
+	expectFetches := func(when string, want int) {
+		t.Helper()
+		if got := upstream.fetches(); got != want {
+			t.Fatalf("%s：/endpoints 被拉取 %d 次，期望 %d 次", when, got, want)
+		}
+	}
+	expectLiveTimes := func(when string, compiledAt, nextPollAt time.Time) {
+		t.Helper()
+		_, body := c.expect(http.StatusOK, "GET", "/admin/api/pools/live", "", admin...)
+		var live struct {
+			CompiledAt time.Time `json:"compiled_at"`
+			NextPollAt time.Time `json:"next_poll_at"`
+		}
+		if err := json.Unmarshal([]byte(body), &live); err != nil {
+			t.Fatalf("%s：GET /admin/api/pools/live：%v；%s", when, err, body)
+		}
+		if !live.CompiledAt.Equal(compiledAt) || !live.NextPollAt.Equal(nextPollAt) {
+			t.Errorf("%s：compiled_at = %v，next_poll_at = %v，期望 %v 和 %v", when, live.CompiledAt, live.NextPollAt, compiledAt, nextPollAt)
+		}
+	}
+
+	expectFetches("启动之后", 1)
+	expectLiveTimes("启动之后", started, started.Add(time.Minute))
+
+	clock.advance(59 * time.Second)
+	expectFetches("第 59 秒", 1)
+	clock.advance(time.Second)
+	expectFetches("第 60 秒", 2)
+	expectLiveTimes("第一次巡检之后", started.Add(time.Minute), started.Add(2*time.Minute))
+	clock.advance(time.Minute)
+	expectFetches("第 120 秒", 3)
+
+	if err := a.close(); err != nil {
+		t.Fatalf("关停：%v", err)
+	}
+	clock.advance(time.Hour)
+	expectFetches("关停之后", 3)
+}
+
+func TestAppStartsWhenFirstEndpointFetchFails(t *testing.T) {
+	upstream := newFakeOpenRouter(t)
+	upstream.setEndpointsDown(true)
+	dbPath := filepath.Join(t.TempDir(), "arbiter.db")
+	seedGroupAndKey(t, dbPath)
+	clock := newSteppedClock()
+	_, c := startAppAt(t, upstream, dbPath, clock)
+	admin := []string{"Authorization", "Bearer " + testAdminPass}
+	const request = `{"model":"sonnet-cheap","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`
+
+	if got := upstream.fetches(); got != 1 {
+		t.Fatalf("启动时 /endpoints 被拉取 %d 次，期望 1 次", got)
+	}
+	c.expect(http.StatusOK, "GET", "/healthz", "")
+	_, body := c.expect(http.StatusOK, "GET", "/admin/api/settings", "", admin...)
+	if !strings.Contains(body, `"has_openrouter_api_key":true`) {
+		t.Errorf("首次拉取失败后的设置 = %s", body)
+	}
+	_, body = c.expect(http.StatusOK, "GET", "/admin/api/pools/live", "", admin...)
+	if !strings.Contains(body, `"fetch_errors":[{"model_id":"acme/alpha"`) || !strings.Contains(body, `"entries":[]`) {
+		t.Errorf("首次拉取失败后的 /pools/live = %s，期望带 acme/alpha 的拉取错误且没有候选", body)
+	}
+	res, _ := c.expect(http.StatusServiceUnavailable, "POST", "/v1/messages", request, "x-api-key", testInternalKey)
+	if got := res.Header.Get("X-Arbiter-Fail-Reason"); got != "empty_pool" {
+		t.Errorf("首次拉取失败后转发请求的 Fail-Reason = %q，期望 empty_pool", got)
+	}
+	if got := upstream.calls(); got != 0 {
+		t.Errorf("没有候选时上游收到 %d 个转发请求，期望 0", got)
+	}
+
+	upstream.setEndpointsDown(false)
+	clock.advance(time.Minute)
+
+	_, body = c.expect(http.StatusOK, "GET", "/v1/models", "", "x-api-key", testInternalKey)
+	if !strings.Contains(body, `"id":"sonnet-cheap"`) {
+		t.Errorf("上游恢复并巡检一次之后 GET /v1/models = %s，期望含 sonnet-cheap", body)
+	}
+}
+
 func TestNewAppFailsOnUnusableDatabasePath(t *testing.T) {
 	upstream := newFakeOpenRouter(t)
 	cfg := config.Config{DBPath: filepath.Join(t.TempDir(), "missing-dir", "arbiter.db"), InternalAPIKey: "k", AdminPassword: "p"}
-	if a, err := newApp(context.Background(), cfg, upstream.srv.URL); err == nil {
+	if a, err := newApp(context.Background(), cfg, upstream.srv.URL, router.SystemClock()); err == nil {
 		_ = a.close()
 		t.Fatal("数据库路径不可用时 newApp 应当返回错误")
 	}

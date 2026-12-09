@@ -30,6 +30,7 @@ const (
 type fakeTimer struct {
 	clock  *fakeClock
 	d      time.Duration
+	due    time.Time
 	f      func()
 	active bool
 }
@@ -85,7 +86,7 @@ func (c *fakeClock) Now() time.Time {
 func (c *fakeClock) AfterFunc(d time.Duration, f func()) router.Timer {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	timer := &fakeTimer{clock: c, d: d, f: f, active: true}
+	timer := &fakeTimer{clock: c, d: d, due: c.now.Add(d), f: f, active: true}
 	c.timers = append(c.timers, timer)
 	c.cond.Broadcast()
 	return timer
@@ -95,6 +96,21 @@ func (c *fakeClock) advance(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
+}
+
+func (c *fakeClock) elapse(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	var due []*fakeTimer
+	for _, timer := range c.timers {
+		if timer.active && !timer.due.After(c.now) {
+			due = append(due, timer)
+		}
+	}
+	c.mu.Unlock()
+	for _, timer := range due {
+		timer.fire()
+	}
 }
 
 func (c *fakeClock) await(t *testing.T, d time.Duration, n int) *fakeTimer {
@@ -469,6 +485,31 @@ func (h *harness) cooldowns() map[router.EndpointKey]string {
 		reasons[entry.Key] = entry.Reason
 	}
 	return reasons
+}
+
+func (h *harness) expectCooldownRemaining(k router.EndpointKey, wantSec int) {
+	h.t.Helper()
+	for _, entry := range h.router.ListCooldowns(h.clock.Now()) {
+		if entry.Key == k {
+			if entry.RemainingSec != wantSec {
+				h.t.Errorf("%s 的冷却剩余 = %d 秒，期望 %d 秒", k, entry.RemainingSec, wantSec)
+			}
+			return
+		}
+	}
+	h.t.Errorf("冷却池里没有 %s", k)
+}
+
+func dataPayloadBytes(frames ...string) int {
+	total := 0
+	for _, frame := range frames {
+		for line := range strings.SplitSeq(frame, "\n") {
+			if payload, ok := strings.CutPrefix(line, "data: "); ok {
+				total += len(payload)
+			}
+		}
+	}
+	return total
 }
 
 func (h *harness) lastLog() router.AuditEntry {

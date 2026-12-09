@@ -76,6 +76,7 @@ type exchange struct {
 	apiKey      string
 	attempts    int
 	lastFailure string
+	lastEntry   router.AuditEntry
 }
 
 func (x *exchange) run() {
@@ -99,7 +100,7 @@ func (x *exchange) run() {
 			return
 		}
 	}
-	x.refuse(errAllCandidatesFailed, failAllCandidatesFailed, "全部候选端点失败，最后一次: "+x.lastFailure, router.AuditEntry{})
+	x.refuse(errAllCandidatesFailed, failAllCandidatesFailed, "全部候选端点失败，最后一次: "+x.lastFailure, x.lastEntry)
 }
 
 func (x *exchange) refuse(kind errorKind, reason, message string, entry router.AuditEntry) {
@@ -141,6 +142,14 @@ func (x *exchange) cooldown() time.Duration {
 	return time.Duration(x.sel.CooldownSec) * time.Second
 }
 
+func (x *exchange) attemptTimeout() time.Duration {
+	firstPacket := time.Duration(x.sel.FailoverTTFTMs) * time.Millisecond
+	if x.in.stream {
+		return firstPacket
+	}
+	return max(firstPacket, nonStreamTimeout)
+}
+
 type attempt struct {
 	x      *exchange
 	hop    int
@@ -151,6 +160,7 @@ type attempt struct {
 }
 
 func (x *exchange) attempt(hop int, cand router.Candidate) verdict {
+	x.lastEntry = candidateEntry(hop, cand)
 	body, err := x.in.upstreamBody(cand)
 	if err != nil {
 		x.lastFailure = err.Error()
@@ -166,7 +176,7 @@ func (x *exchange) attempt(hop int, cand router.Candidate) verdict {
 	req.Header = upstreamHeader(x.r.Header, x.apiKey)
 
 	a := &attempt{x: x, hop: hop, cand: cand, ctx: attemptCtx, cancel: cancelAttempt}
-	a.ttft = x.proxy.clock.AfterFunc(time.Duration(x.sel.FailoverTTFTMs)*time.Millisecond, cancelAttempt)
+	a.ttft = x.proxy.clock.AfterFunc(x.attemptTimeout(), cancelAttempt)
 	defer a.ttft.Stop()
 	x.attempts++
 	resp, err := x.proxy.client.Do(req)
@@ -187,15 +197,17 @@ func (x *exchange) attempt(hop int, cand router.Candidate) verdict {
 	}
 }
 
-func (a *attempt) entry() router.AuditEntry {
+func candidateEntry(hop int, cand router.Candidate) router.AuditEntry {
 	return router.AuditEntry{
-		ModelID:       a.cand.ModelID,
-		ProviderTag:   a.cand.ProviderTag,
-		Quantization:  a.cand.Quantization,
-		Hop:           a.hop,
-		DiscountRatio: a.cand.WeightedDiscountRatio,
+		ModelID:       cand.ModelID,
+		ProviderTag:   cand.ProviderTag,
+		Quantization:  cand.Quantization,
+		Hop:           hop,
+		DiscountRatio: cand.WeightedDiscountRatio,
 	}
 }
+
+func (a *attempt) entry() router.AuditEntry { return candidateEntry(a.hop, a.cand) }
 
 func (a *attempt) providerFailure(reason string) verdict {
 	a.ttft.Stop()
@@ -390,32 +402,37 @@ func (a *attempt) relay(frames *frameReader, out *timedWriter, preread []byte, s
 	if err := out.writeFlush(preread); err != nil {
 		return outcomeClientDisconnected
 	}
-	var idleFired atomic.Bool
-	fragmented := false
+	var (
+		idleFired atomic.Bool
+		oversized splitFrame
+	)
 	for {
 		watchdog := x.proxy.clock.AfterFunc(idleReadTimeout, func() {
 			idleFired.Store(true)
 			a.cancel()
 		})
-		frame, complete, err := frames.next(maxRelayFrameBytes)
+		chunk, complete, err := frames.next(maxRelayFrameBytes)
 		watchdog.Stop()
-		ended := errors.Is(err, io.EOF)
-		if len(frame) > 0 && (complete || ended) && !fragmented {
-			info := decodeFrame(frame)
-			if info.droppable() {
-				frame = nil
+		exceedsRelayLimit := !complete && err == nil
+		switch {
+		case oversized.open || exceedsRelayLimit:
+			if frame, whole := oversized.add(chunk, complete); whole {
+				stats.observe(x.wire, decodeFrame(frame))
+			}
+		case complete:
+			if info := decodeFrame(chunk); info.droppable() {
+				chunk = nil
 			} else {
 				stats.observe(x.wire, info)
 			}
 		}
-		fragmented = !complete && err == nil
-		if writeErr := out.writeFlush(frame); writeErr != nil {
+		if writeErr := out.writeFlush(chunk); writeErr != nil {
 			return outcomeClientDisconnected
 		}
 		switch {
 		case err == nil:
 			continue
-		case ended && stats.terminated:
+		case errors.Is(err, io.EOF) && stats.terminated:
 			return outcomeSuccess
 		case x.r.Context().Err() != nil:
 			return outcomeClientDisconnected

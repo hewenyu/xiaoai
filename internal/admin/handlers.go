@@ -251,6 +251,7 @@ func (a *API) blockProvider(w http.ResponseWriter, r *http.Request) {
 type snapshotStats struct {
 	CompiledAt      *time.Time `json:"compiled_at"`
 	NextWakeAt      *time.Time `json:"next_wake_at"`
+	NextPollAt      *time.Time `json:"next_poll_at"`
 	PollIntervalSec int        `json:"poll_interval_sec"`
 }
 
@@ -263,6 +264,10 @@ func newSnapshotStats(view router.LiveView) snapshotStats {
 	if view.NextWake != nil {
 		nextWake := view.NextWake.UTC()
 		stats.NextWakeAt = &nextWake
+	}
+	if !view.NextPollAt.IsZero() {
+		nextPoll := view.NextPollAt.UTC()
+		stats.NextPollAt = &nextPoll
 	}
 	return stats
 }

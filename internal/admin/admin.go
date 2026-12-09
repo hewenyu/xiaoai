@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/hewenyu/xiaoai/internal/config"
@@ -19,7 +18,6 @@ const (
 	apiPrefix = "/admin/api/"
 
 	maxBodyBytes = 1 << 20
-	bearerPrefix = "Bearer "
 
 	corsAllowHeaders = "Authorization, Content-Type"
 	corsAllowMethods = "GET, POST, PUT, DELETE, OPTIONS"
@@ -98,7 +96,7 @@ func (a *API) Handler() http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if !config.ConstantTimeEqual(bearerToken(r), a.password) {
+		if token, _ := config.BearerToken(r.Header.Get("Authorization")); !config.ConstantTimeEqual(token, a.password) {
 			fail(w, http.StatusUnauthorized, codeUnauthorized, "管理密码缺失或不正确")
 			return
 		}
@@ -113,14 +111,6 @@ func localOrigin(origin string) bool {
 		return false
 	}
 	return u.Hostname() == originLocalhost || u.Hostname() == originLoopback
-}
-
-func bearerToken(r *http.Request) string {
-	auth := r.Header.Get("Authorization")
-	if len(auth) < len(bearerPrefix) || !strings.EqualFold(auth[:len(bearerPrefix)], bearerPrefix) {
-		return ""
-	}
-	return strings.TrimSpace(auth[len(bearerPrefix):])
 }
 
 type errorBody struct {

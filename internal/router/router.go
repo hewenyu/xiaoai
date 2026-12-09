@@ -38,6 +38,7 @@ type Router struct {
 	endpoints     map[string]modelEndpoints
 	boundaryTimer Timer
 	pollTimer     Timer
+	nextPollAt    time.Time
 	timerGen      uint64
 	pollCtx       context.Context
 	cancelPoll    context.CancelFunc
@@ -108,6 +109,7 @@ func (r *Router) armPoll() {
 		interval = snap.global.pollInterval()
 	}
 	pollCtx := r.pollCtx
+	r.nextPollAt = r.clock.Now().Add(interval)
 	r.pollTimer = r.clock.AfterFunc(interval, func() {
 		if pollCtx.Err() != nil {
 			return
@@ -131,6 +133,7 @@ func (r *Router) Close() {
 		r.pollTimer.Stop()
 		r.pollTimer = nil
 	}
+	r.nextPollAt = time.Time{}
 	if r.cancelPoll != nil {
 		r.cancelPoll()
 	}
@@ -138,6 +141,15 @@ func (r *Router) Close() {
 
 	r.refreshMu.Lock()
 	defer r.refreshMu.Unlock()
+}
+
+func (r *Router) scheduledPoll() time.Time {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	if r.pollCtx == nil || r.pollCtx.Err() != nil {
+		return time.Time{}
+	}
+	return r.nextPollAt
 }
 
 func (r *Router) Refresh(ctx context.Context) error { return r.reload(ctx, false) }

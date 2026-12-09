@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hewenyu/xiaoai/internal/router"
 )
@@ -32,6 +33,7 @@ func TestMessagesHandshakeThenStallFailsOverInvisibly(t *testing.T) {
 	expectHeader(t, rec, headerPriceOut, "20.00")
 	expectHeader(t, rec, headerContentType, "text/event-stream")
 	h.expectCooldowns(map[router.EndpointKey]string{key("p1", "fp8"): reasonTTFTTimeout})
+	h.expectCooldownRemaining(key("p1", "fp8"), defaultSetup().group.CooldownSec)
 
 	log := h.lastLog()
 	if log.Outcome != outcomeSuccess || log.Hop != 1 || log.Attempts != 2 || log.ProviderTag != "p2" ||
@@ -355,6 +357,73 @@ func TestOversizedFrameAfterCommitIsRelayedIntact(t *testing.T) {
 	}
 	if log := h.lastLog(); log.Outcome != outcomeSuccess || log.CompletionTokens != 7 {
 		t.Errorf("审计日志 = %+v，期望 success 且 CompletionTokens 为 7", log)
+	}
+}
+
+func TestOversizedTerminalFrameStillCompletesTheStream(t *testing.T) {
+	frames := responseStream("p1")
+	completedWith := func(padBytes int) string {
+		return "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null,\"output_text\":\"" +
+			strings.Repeat("z", padBytes) + "\",\"usage\":{\"input_tokens\":9,\"output_tokens\":5}}}\n\n"
+	}
+	for _, tc := range []struct {
+		name             string
+		padBytes         int
+		outcome          string
+		prompt, complete int
+	}{
+		{"4 MiB 到 32 MiB 之间照常识别终止事件和 usage", maxRelayFrameBytes + maxRelayFrameBytes/2, outcomeSuccess, 9, 5},
+		{"超过 32 MiB 放弃识别", maxUpstreamBodyBytes, outcomeStreamInterrupted, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			stream := []string{frames[0], frames[1], frames[2], frames[3], completedWith(tc.padBytes), frames[5]}
+			h.upstream.on("p1", sse(stream...))
+
+			rec := h.post("/v1/responses", responsesBody)
+
+			expectStatus(t, rec, http.StatusOK)
+			if got, want := rec.Body.String(), strings.Join(stream, ""); got != want {
+				t.Errorf("超大终止帧没有逐字节透传：长度 %d，期望 %d", len(got), len(want))
+			}
+			h.expectCooldowns(nil)
+			if log := h.lastLog(); log.Outcome != tc.outcome || log.PromptTokens != tc.prompt || log.CompletionTokens != tc.complete {
+				t.Errorf("审计日志 = %+v，期望 %s、Token %d/%d", log, tc.outcome, tc.prompt, tc.complete)
+			}
+		})
+	}
+}
+
+func TestUnterminatedOrMalformedTerminalFrameDoesNotCompleteTheStream(t *testing.T) {
+	frames := responseStream("p1")
+	pad := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"0123456789012345678901234567890123456789\"}\n\n"
+	head := []string{frames[0], frames[2]}
+	body := []string{pad, pad, pad, pad}
+	if tokens := dataPayloadBytes(append(append([]string{}, head...), body...)...) / estimatedBytesPerOutputToken; tokens < slaMinOutputTokens {
+		t.Fatalf("估算的 Token 数只有 %d，旧实现也不会因此冷却，用例失去意义", tokens)
+	}
+	const truncated = "{\"type\":\"response.completed\",\"response\":{\"status\":\"compl"
+	for _, tc := range []struct{ name, tail string }{
+		{"带 event 行的半截 data 后 EOF", "event: response.completed\ndata: " + truncated},
+		{"JSON 完整但没有空行就 EOF", "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null}}\n"},
+		{"以空行结束而 data 不是合法 JSON", "event: response.completed\ndata: " + truncated + "\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, withMinThroughput(100))
+			tail := append(append([]string{}, body...), tc.tail)
+			h.upstream.on("p1", h.generateOver(time.Minute, head, tail))
+
+			rec := h.post("/v1/responses", responsesBody)
+
+			expectStatus(t, rec, http.StatusOK)
+			if got, want := rec.Body.String(), strings.Join(head, "")+strings.Join(tail, ""); got != want {
+				t.Errorf("下游收到的流 = %q，期望 %q", got, want)
+			}
+			h.expectCooldowns(nil)
+			if log := h.lastLog(); log.Outcome != outcomeStreamInterrupted {
+				t.Errorf("审计日志 Outcome = %q，期望 %q", log.Outcome, outcomeStreamInterrupted)
+			}
+		})
 	}
 }
 

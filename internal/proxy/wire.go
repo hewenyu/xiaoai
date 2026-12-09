@@ -3,15 +3,14 @@ package proxy
 import (
 	"encoding/json"
 	"net/http"
-	"strings"
 
+	"github.com/hewenyu/xiaoai/internal/config"
 	"github.com/hewenyu/xiaoai/internal/router"
 )
 
 const (
 	headerAPIKey        = "X-Api-Key"
 	headerAuthorization = "Authorization"
-	bearerPrefix        = "Bearer "
 
 	eventPing              = "ping"
 	eventError             = "error"
@@ -68,15 +67,8 @@ func (w wire) credential(r *http.Request) string {
 			return key
 		}
 	}
-	return bearerToken(r)
-}
-
-func bearerToken(r *http.Request) string {
-	auth := r.Header.Get(headerAuthorization)
-	if len(auth) < len(bearerPrefix) || !strings.EqualFold(auth[:len(bearerPrefix)], bearerPrefix) {
-		return ""
-	}
-	return strings.TrimSpace(auth[len(bearerPrefix):])
+	token, _ := config.BearerToken(r.Header.Get(headerAuthorization))
+	return token
 }
 
 type frameRole int

@@ -15,6 +15,8 @@ const (
 
 	DefaultListenAddr = ":8090"
 	DefaultDBPath     = "./arbiter.db"
+
+	bearerScheme = "Bearer "
 )
 
 type Config struct {
@@ -57,3 +59,13 @@ func ConstantTimeEqual(got, want string) bool {
 	wantSum := sha256.Sum256([]byte(want))
 	return subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) == 1
 }
+
+func BearerToken(header string) (string, bool) {
+	if len(header) < len(bearerScheme) || !strings.EqualFold(header[:len(bearerScheme)], bearerScheme) {
+		return "", false
+	}
+	token := strings.TrimSpace(header[len(bearerScheme):])
+	return token, token != ""
+}
+
+func BearerHeader(token string) string { return bearerScheme + token }

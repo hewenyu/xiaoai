@@ -86,11 +86,16 @@ func TestModelsListsActiveAliases(t *testing.T) {
 		t.Errorf("响应体 = %s，期望 %s", got, want)
 	}
 
-	empty := newHarness(t, aboveRedLine)
-	rec = empty.serve(req.Clone(req.Context()))
-	expectStatus(t, rec, http.StatusOK)
-	if got, want := rec.Body.String(), `{"object":"list","data":[]}`; got != want {
-		t.Errorf("没有可用模型时响应体 = %s，期望 %s", got, want)
+	for name, tweak := range map[string]func(*setup){
+		"没有可用模型":  aboveRedLine,
+		"未配置上游密钥": func(s *setup) { s.global.OpenRouterAPIKey = "" },
+	} {
+		empty := newHarness(t, tweak)
+		rec = empty.serve(req.Clone(req.Context()))
+		expectStatus(t, rec, http.StatusOK)
+		if got, want := rec.Body.String(), `{"object":"list","data":[]}`; got != want {
+			t.Errorf("%s时响应体 = %s，期望 %s", name, got, want)
+		}
 	}
 }
 
@@ -120,6 +125,22 @@ func TestInvalidRequestsAreRejectedBeforeRouting(t *testing.T) {
 			`{"error":{"message":"请求体不合法: max_output_tokens 必须是不为负的整数","type":"invalid_request_error","code":"invalid_request"}}`},
 		{"max_tokens 是字符串", "/v1/messages", `{"model":"sonnet-cheap","max_tokens":"many"}`, 400,
 			`{"type":"error","error":{"type":"invalid_request_error","message":"请求体不合法: max_tokens 必须是不为负的整数"}}`},
+		{"max_tokens 是空串", "/v1/messages", `{"model":"sonnet-cheap","max_tokens":""}`, 400,
+			`{"type":"error","error":{"type":"invalid_request_error","message":"请求体不合法: max_tokens 必须是不为负的整数"}}`},
+		{"max_tokens 是空数组", "/v1/messages", `{"model":"sonnet-cheap","max_tokens": [] }`, 400,
+			`{"type":"error","error":{"type":"invalid_request_error","message":"请求体不合法: max_tokens 必须是不为负的整数"}}`},
+		{"max_tokens 是空对象", "/v1/messages", `{"model":"sonnet-cheap","max_tokens":{}}`, 400,
+			`{"type":"error","error":{"type":"invalid_request_error","message":"请求体不合法: max_tokens 必须是不为负的整数"}}`},
+		{"max_tokens 是小数", "/v1/messages", `{"model":"sonnet-cheap","max_tokens":1.5}`, 400,
+			`{"type":"error","error":{"type":"invalid_request_error","message":"请求体不合法: max_tokens 必须是不为负的整数"}}`},
+		{"max_tokens 是布尔值", "/v1/messages", `{"model":"sonnet-cheap","max_tokens":true}`, 400,
+			`{"type":"error","error":{"type":"invalid_request_error","message":"请求体不合法: max_tokens 必须是不为负的整数"}}`},
+		{"max_output_tokens 是空串", "/v1/responses", `{"model":"sonnet-cheap","max_output_tokens":""}`, 400,
+			`{"error":{"message":"请求体不合法: max_output_tokens 必须是不为负的整数","type":"invalid_request_error","code":"invalid_request"}}`},
+		{"max_output_tokens 是空数组", "/v1/responses", `{"model":"sonnet-cheap","max_output_tokens":[]}`, 400,
+			`{"error":{"message":"请求体不合法: max_output_tokens 必须是不为负的整数","type":"invalid_request_error","code":"invalid_request"}}`},
+		{"max_output_tokens 是空对象", "/v1/responses", `{"model":"sonnet-cheap","max_output_tokens":{}}`, 400,
+			`{"error":{"message":"请求体不合法: max_output_tokens 必须是不为负的整数","type":"invalid_request_error","code":"invalid_request"}}`},
 		{"stream 不是布尔值", "/v1/messages", `{"model":"sonnet-cheap","stream":"yes"}`, 400,
 			`{"type":"error","error":{"type":"invalid_request_error","message":"请求体不合法: stream 必须是布尔值"}}`},
 		{"messages 超过 32 MiB", "/v1/messages", `{"model":"sonnet-cheap","pad":"` + strings.Repeat("x", maxRequestBodyBytes) + `"}`, 413,
@@ -381,6 +402,7 @@ func TestRequestFeaturesFilterCandidates(t *testing.T) {
 			`{"model":"sonnet-cheap","text":{"format":{"type":"json_schema"}},"input":"x"}`, "p2"},
 		{"responses 的 text.format 为 text", noTools, "/v1/responses",
 			`{"model":"sonnet-cheap","text":{"format":{"type":"text"}},"input":"x"}`, "p1"},
+		{"max_tokens 为 null 时不按输出上限过滤", smallOutput, "/v1/messages", `{"model":"sonnet-cheap","max_tokens": null ,"messages":[]}`, "p1"},
 		{"max_tokens 在上限内", smallOutput, "/v1/messages", `{"model":"sonnet-cheap","max_tokens":1000,"messages":[]}`, "p1"},
 		{"max_tokens 超过端点上限", smallOutput, "/v1/messages", `{"model":"sonnet-cheap","max_tokens":1001,"messages":[]}`, "p2"},
 		{"responses 取 max_output_tokens", smallOutput, "/v1/responses", `{"model":"sonnet-cheap","max_output_tokens":1001,"input":"x"}`, "p2"},

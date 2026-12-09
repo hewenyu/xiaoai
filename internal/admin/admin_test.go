@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,11 +30,13 @@ const (
 	minimalGroup  = `{"alias":"sonnet-cheap","baseline_prompt_1m":100,"baseline_completion_1m":100,"models":[{"model_id":"acme/alpha","tier":1}]}`
 )
 
-type frozenClock struct{ at time.Time }
+type manualClock struct{ at time.Time }
 
-func (c frozenClock) Now() time.Time { return c.at }
+func (c *manualClock) Now() time.Time { return c.at }
 
-func (frozenClock) AfterFunc(time.Duration, func()) router.Timer { return idleTimer{} }
+func (*manualClock) AfterFunc(time.Duration, func()) router.Timer { return idleTimer{} }
+
+func (c *manualClock) advance(d time.Duration) { c.at = c.at.Add(d) }
 
 type idleTimer struct{}
 
@@ -41,6 +45,7 @@ func (idleTimer) Stop() bool { return true }
 type countingFetcher struct {
 	mu        sync.Mutex
 	endpoints map[string][]openrouter.Endpoint
+	errs      map[string]error
 	calls     map[string]int
 	keys      []string
 }
@@ -50,6 +55,9 @@ func (f *countingFetcher) ListEndpoints(_ context.Context, apiKey, model string)
 	defer f.mu.Unlock()
 	f.calls[model]++
 	f.keys = append(f.keys, apiKey)
+	if err := f.errs[model]; err != nil {
+		return nil, err
+	}
 	out := slices.Clone(f.endpoints[model])
 	for i := range out {
 		out[i].ModelID = model
@@ -97,7 +105,7 @@ type harness struct {
 	store   *store.Store
 	router  *router.Router
 	fetcher *countingFetcher
-	clock   frozenClock
+	clock   *manualClock
 	handler http.Handler
 }
 
@@ -111,7 +119,7 @@ func newHarness(t *testing.T) *harness {
 	h := &harness{
 		t:     t,
 		store: st,
-		clock: frozenClock{at: time.Date(2026, 12, 9, 20, 0, 0, 0, time.FixedZone("UTC+8", 8*60*60))},
+		clock: &manualClock{at: time.Date(2026, 12, 9, 20, 0, 0, 0, time.FixedZone("UTC+8", 8*60*60))},
 		fetcher: &countingFetcher{
 			endpoints: map[string][]openrouter.Endpoint{alphaModel: {endpoint("p1", 10), endpoint("p2", 20), endpoint("pricey", 90)}},
 			calls:     make(map[string]int),
@@ -164,6 +172,27 @@ func (h *harness) expectError(rec *httptest.ResponseRecorder, status int, code s
 	var body errorBody
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Error.Code != code || body.Error.Message == "" {
 		h.t.Errorf("错误体 = %s，期望 code=%s 且 message 非空", rec.Body.String(), code)
+	}
+}
+
+func (h *harness) startPolling() {
+	h.t.Helper()
+	if err := h.router.Start(context.Background()); err != nil {
+		h.t.Fatalf("Start: %v", err)
+	}
+}
+
+func expectSameJSON(t *testing.T, what string, got []byte, want string) {
+	t.Helper()
+	var gotValue, wantValue any
+	if err := json.Unmarshal(got, &gotValue); err != nil {
+		t.Fatalf("%s 不是 JSON：%v；%s", what, err, got)
+	}
+	if err := json.Unmarshal([]byte(want), &wantValue); err != nil {
+		t.Fatalf("%s 的期望值不是 JSON：%v", what, err)
+	}
+	if !reflect.DeepEqual(gotValue, wantValue) {
+		t.Errorf("%s =\n%s\n期望\n%s", what, got, want)
 	}
 }
 
@@ -470,7 +499,7 @@ func TestRefreshRefetchesAndReportsTheSnapshot(t *testing.T) {
 
 	stats := h.do(http.MethodPost, "/admin/api/refresh", "")
 
-	want := `{"compiled_at":"2026-12-09T12:00:00Z","next_wake_at":null,"poll_interval_sec":60,"groups":1,"candidates":2,"rejected":1,"fetch_errors":0}`
+	want := `{"compiled_at":"2026-12-09T12:00:00Z","next_wake_at":null,"next_poll_at":null,"poll_interval_sec":60,"groups":1,"candidates":2,"rejected":1,"fetch_errors":0}`
 	if stats.Code != http.StatusOK || stats.Body.String() != want {
 		t.Errorf("POST /refresh = %d %s，期望 200 %s", stats.Code, stats.Body.String(), want)
 	}
@@ -484,7 +513,7 @@ func TestLivePoolsCooldownsAndLogs(t *testing.T) {
 
 	emptyPools := h.do(http.MethodGet, "/admin/api/pools/live", "")
 	if got, want := emptyPools.Body.String(),
-		`{"compiled_at":"2026-12-09T12:00:00Z","next_wake_at":null,"poll_interval_sec":60,"now":"2026-12-09T12:00:00Z","pools":[],"cooldowns":[]}`; got != want {
+		`{"compiled_at":"2026-12-09T12:00:00Z","next_wake_at":null,"next_poll_at":null,"poll_interval_sec":60,"now":"2026-12-09T12:00:00Z","pools":[],"cooldowns":[]}`; got != want {
 		t.Errorf("没有路由组时 /pools/live = %s，期望 %s", got, want)
 	}
 	if got := h.do(http.MethodGet, "/admin/api/logs", "").Body.String(); got != `{"logs":[]}` {
@@ -576,4 +605,127 @@ func TestOversizedAdminBodyIsRejected(t *testing.T) {
 	h := newHarness(t)
 	rec := h.do(http.MethodPost, "/admin/api/groups", `{"alias":"`+strings.Repeat("a", maxBodyBytes)+`"}`)
 	h.expectError(rec, http.StatusBadRequest, codeInvalidBody)
+}
+
+const (
+	fullGroup = `{"alias":"full","protocol":"messages","enabled":true,"baseline_prompt_1m":100,"baseline_completion_1m":200,
+"max_discount_ratio":0.4,"price_mode":"strict","failover_ttft_ms":4000,"cooldown_sec":120,
+"models":[{"model_id":"acme/alpha","tier":2},{"model_id":"acme/missing","tier":1}],
+"filters":{"min_context_length":1000,"allowed_quantizations":["fp16","fp8"],"tools_quantizations":["fp16"],
+"min_uptime":90,"max_ttft_p90_ms":5000,"min_throughput_p90_tps":10},
+"schedule":{"valid_from":1796083200,"valid_until":1798761600,"grace_buffer_sec":30,"utc_days":["mon","tue","wed","thu","fri"],
+"utc_start":800,"utc_end":2000,"windows":[{"utc_days":["wed"],"utc_start":900,"utc_end":1800}]},
+"blocked_providers":["blocked"]}`
+	replacedGroup = `{"alias":"full-v2","protocol":"responses","enabled":false,"baseline_prompt_1m":50,"baseline_completion_1m":75,
+"max_discount_ratio":0.6,"price_mode":"blended","failover_ttft_ms":1500,"cooldown_sec":30,
+"models":[{"model_id":"acme/alpha","tier":3}],
+"filters":{"min_context_length":2000,"allowed_quantizations":["fp8"],"tools_quantizations":["fp8","fp16"],
+"min_uptime":95,"max_ttft_p90_ms":3000,"min_throughput_p90_tps":20},
+"schedule":{"valid_from":1796169600,"valid_until":1798848000,"grace_buffer_sec":45,"utc_days":["sat","sun"],
+"utc_start":100,"utc_end":2300,"windows":[{"utc_days":["sun"],"utc_start":200,"utc_end":400},{"utc_start":600,"utc_end":700}]},
+"blocked_providers":["other","blocked"]}`
+)
+
+func TestGroupFieldsSurviveCreateReplaceAndReadBack(t *testing.T) {
+	h := newHarness(t)
+	storedGroup := func(what string) []byte {
+		t.Helper()
+		listed := h.mustDo(http.StatusOK, http.MethodGet, "/admin/api/groups", "")
+		groups := listed["groups"].([]any)
+		if len(groups) != 1 {
+			t.Fatalf("%s：列表里有 %d 个路由组，期望 1 个", what, len(groups))
+		}
+		group := groups[0].(map[string]any)
+		if updatedAt, ok := group["updated_at"].(float64); !ok || updatedAt <= 0 {
+			t.Errorf("%s：updated_at = %v，期望正的 Unix 秒", what, group["updated_at"])
+		}
+		delete(group, "updated_at")
+		encoded, err := json.Marshal(group)
+		if err != nil {
+			t.Fatalf("%s：%v", what, err)
+		}
+		return encoded
+	}
+	withID := func(body string, id int64) string {
+		return strings.Replace(body, `{"alias"`, `{"id":`+strconv.FormatInt(id, 10)+`,"alias"`, 1)
+	}
+
+	created := h.mustDo(http.StatusCreated, http.MethodPost, "/admin/api/groups", fullGroup)
+	id := int64(created["id"].(float64))
+	expectSameJSON(t, "POST 之后 GET 回读的路由组", storedGroup("POST"), withID(fullGroup, id))
+
+	h.mustDo(http.StatusOK, http.MethodPut, "/admin/api/groups/"+strconv.FormatInt(id, 10), replacedGroup)
+	expectSameJSON(t, "PUT 之后 GET 回读的路由组", storedGroup("PUT"), withID(replacedGroup, id))
+
+	h.mustDo(http.StatusOK, http.MethodPut, "/admin/api/groups/"+strconv.FormatInt(id, 10), minimalGroup)
+	expectSameJSON(t, "PUT 最小请求体之后 GET 回读的路由组", storedGroup("PUT 最小请求体"),
+		`{"id":`+strconv.FormatInt(id, 10)+`,"alias":"sonnet-cheap","protocol":"both","enabled":true,"baseline_prompt_1m":100,
+"baseline_completion_1m":100,"max_discount_ratio":0.5,"price_mode":"blended","failover_ttft_ms":2500,"cooldown_sec":90,
+"models":[{"model_id":"acme/alpha","tier":1}],"filters":{},"schedule":{},"blocked_providers":[]}`)
+}
+
+func TestLivePoolsExposeEveryField(t *testing.T) {
+	h := newHarness(t)
+	h.mustDo(http.StatusOK, http.MethodPut, "/admin/api/settings", `{"fee_multiplier":1.25}`)
+	h.startPolling()
+	night := endpoint("night", 8)
+	night.Quantization, night.ProviderName, night.Pricing.Completion = "fp16", "Night Cloud", perToken(16)
+	maxCompletion, maxPrompt := 4096, 100000
+	night.MaxCompletionTokens, night.MaxPromptTokens = &maxCompletion, &maxPrompt
+	windowPrompt, windowCompletion, windowStart, windowEnd := perToken(4), perToken(8), 1130, 1330
+	night.Pricing.Overrides = []openrouter.PricingOverride{
+		{Prompt: &windowPrompt, Completion: &windowCompletion, UTCStart: &windowStart, UTCEnd: &windowEnd},
+	}
+	mid := endpoint("mid", 12)
+	mid.Pricing.Completion = perToken(24)
+	h.fetcher.endpoints[alphaModel] = []openrouter.Endpoint{night, mid, endpoint("over", 90), endpoint("blocked", 5)}
+	h.fetcher.errs = map[string]error{"acme/missing": errors.New("上游 503")}
+
+	created := h.mustDo(http.StatusCreated, http.MethodPost, "/admin/api/groups", fullGroup)
+	id := strconv.FormatInt(int64(created["id"].(float64)), 10)
+	idle := h.mustDo(http.StatusCreated, http.MethodPost, "/admin/api/groups",
+		strings.Replace(minimalGroup, `{"alias":"sonnet-cheap"`, `{"enabled":false,"alias":"idle"`, 1))
+	idleID := strconv.FormatInt(int64(idle["id"].(float64)), 10)
+	h.clock.advance(40 * time.Second)
+	h.mustDo(http.StatusOK, http.MethodPost, "/admin/api/groups/"+id+"/block-provider", `{"provider":"blocked"}`)
+	h.router.MarkCooldown(router.NewEndpointKey(alphaModel, "mid", "fp8"), 45*time.Second, "ttft_timeout")
+	h.clock.advance(5 * time.Second)
+
+	live := h.do(http.MethodGet, "/admin/api/pools/live", "")
+
+	if live.Code != http.StatusOK {
+		t.Fatalf("GET /pools/live 状态码 = %d：%s", live.Code, live.Body.String())
+	}
+	expectSameJSON(t, "GET /pools/live", live.Body.Bytes(), `{
+"compiled_at":"2026-12-09T12:00:40Z","next_wake_at":"2026-12-09T13:29:30Z","next_poll_at":"2026-12-09T12:01:00Z",
+"poll_interval_sec":60,"now":"2026-12-09T12:00:45Z",
+"pools":[
+ {"group_id":`+id+`,"alias":"full","protocol":"messages","price_mode":"strict","enabled":true,"schedule_active":true,"config_error":"",
+  "entries":[
+   {"rank":1,"key":"acme/alpha|night|fp16","model_id":"acme/alpha","tier":2,"provider_tag":"night","provider_name":"Night Cloud",
+    "quantization":"fp16","max_price":{"prompt":32,"completion":64,"request":0},"bare_prompt_1m":4,"bare_completion_1m":8,
+    "real_prompt_1m":5,"real_completion_1m":10,"weighted_real_cost_1m":30,"weighted_discount_ratio":0.05,
+    "has_complete_telemetry":true,"uptime":99,"latency_p90_ms":800,"throughput_p90":50,"context_length":128000,
+    "max_completion_tokens":4096,"max_prompt_tokens":100000,"closing_in_sec":5325,
+    "cooling_down":false,"cooldown_remaining_sec":0,"cooldown_reason":""},
+   {"rank":0,"key":"acme/alpha|mid|fp8","model_id":"acme/alpha","tier":2,"provider_tag":"mid","provider_name":"mid",
+    "quantization":"fp8","max_price":{"prompt":32,"completion":64,"request":0},"bare_prompt_1m":12,"bare_completion_1m":24,
+    "real_prompt_1m":15,"real_completion_1m":30,"weighted_real_cost_1m":90,"weighted_discount_ratio":0.15,
+    "has_complete_telemetry":true,"uptime":99,"latency_p90_ms":800,"throughput_p90":50,"context_length":128000,
+    "max_completion_tokens":null,"max_prompt_tokens":null,"closing_in_sec":null,
+    "cooling_down":true,"cooldown_remaining_sec":40,"cooldown_reason":"ttft_timeout"}],
+  "rejected":[
+   {"model_id":"acme/alpha","tier":2,"provider_tag":"over","provider_name":"over","quantization":"fp8","reason":"above_red_line",
+    "detail":"裸价 prompt=90 completion=90 USD/1M，含费加权折数 0.9375，红线 0.4（strict）"},
+   {"model_id":"acme/alpha","tier":2,"provider_tag":"blocked","provider_name":"blocked","quantization":"fp8","reason":"blocked_provider",
+    "detail":"命中黑名单 blocked"}],
+  "fetch_errors":[{"model_id":"acme/missing","error":"上游 503"}]},
+ {"group_id":`+idleID+`,"alias":"idle","protocol":"both","price_mode":"blended","enabled":false,"schedule_active":true,"config_error":"",
+  "entries":[],"rejected":[],"fetch_errors":[]}],
+"cooldowns":[{"id":"YWNtZS9hbHBoYXxtaWR8ZnA4","key":"acme/alpha|mid|fp8","until":"2026-12-09T12:01:25Z","remaining_sec":40,"reason":"ttft_timeout"}]}`)
+
+	refreshed := h.do(http.MethodPost, "/admin/api/refresh", "")
+
+	expectSameJSON(t, "POST /refresh", refreshed.Body.Bytes(), `{"compiled_at":"2026-12-09T12:00:45Z","next_wake_at":"2026-12-09T13:29:30Z",
+"next_poll_at":"2026-12-09T12:01:00Z","poll_interval_sec":60,"groups":2,"candidates":2,"rejected":2,"fetch_errors":1,"refresh_error":"上游 503"}`)
 }

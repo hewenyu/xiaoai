@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -15,7 +16,8 @@ import (
 )
 
 const (
-	maxRequestBodyBytes   = 32 << 20
+	bytesPerMiB           = 1 << 20
+	maxRequestBodyBytes   = 32 * bytesPerMiB
 	maxUpstreamBodyBytes  = 32 << 20
 	maxErrorBodyBytes     = 1 << 20
 	maxPrereadBytes       = 2 << 20
@@ -23,6 +25,7 @@ const (
 	streamReadBufferBytes = 32 << 10
 
 	idleReadTimeout              = 180 * time.Second
+	nonStreamTimeout             = 180 * time.Second
 	upstreamIdleConnTimeout      = 90 * time.Second
 	upstreamMaxIdleConnsPerHost  = 64
 	estimatedBytesPerOutputToken = 4
@@ -92,7 +95,7 @@ func (p *Proxy) forward(w wire) http.Handler {
 			kind, message := errInvalidRequest, "读取请求体失败"
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
-				kind, message = errRequestTooLarge, "请求体超过 32 MiB"
+				kind, message = errRequestTooLarge, fmt.Sprintf("请求体超过 %d MiB", maxRequestBodyBytes/bytesPerMiB)
 			}
 			writeJSON(rw, kind.shape().status, w.errorBody(kind, message))
 			return
@@ -137,7 +140,7 @@ func (p *Proxy) models(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	list := modelList{Object: objectList, Data: []modelItem{}}
-	if snap := p.router.Snapshot(); snap != nil {
+	if snap := p.router.Snapshot(); snap != nil && p.router.OpenRouterAPIKey() != "" {
 		created := snap.CompiledAt().Unix()
 		for _, active := range p.router.ActiveModels(p.clock.Now()) {
 			list.Data = append(list.Data, modelItem{ID: active.Alias, Object: objectModel, Created: created, OwnedBy: modelsOwner})

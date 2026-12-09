@@ -43,7 +43,7 @@ func run() error {
 	defer stop()
 	context.AfterFunc(ctx, stop)
 
-	a, err := newApp(ctx, cfg, openrouter.DefaultBaseURL)
+	a, err := newApp(ctx, cfg, openrouter.DefaultBaseURL, router.SystemClock())
 	if err != nil {
 		return err
 	}
@@ -61,12 +61,12 @@ type app struct {
 	store   *store.Store
 }
 
-func newApp(ctx context.Context, cfg config.Config, openRouterBaseURL string) (*app, error) {
+func newApp(ctx context.Context, cfg config.Config, openRouterBaseURL string, clock router.Clock) (*app, error) {
 	st, err := store.Open(ctx, cfg.DBPath)
 	if err != nil {
 		return nil, fmt.Errorf("打开数据库: %w", err)
 	}
-	rt := router.New(st, openrouter.NewClient(openrouter.WithBaseURL(openRouterBaseURL)),
+	rt := router.New(st, openrouter.NewClient(openrouter.WithBaseURL(openRouterBaseURL)), router.WithClock(clock),
 		router.WithRefreshErrorHandler(func(err error) { log.Printf("刷新路由表: %v", err) }))
 	if err := rt.Start(ctx); err != nil {
 		log.Printf("首次刷新路由表: %v", err)
@@ -74,8 +74,8 @@ func newApp(ctx context.Context, cfg config.Config, openRouterBaseURL string) (*
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz)
-	proxy.New(rt, cfg.InternalAPIKey, proxy.WithBaseURL(openRouterBaseURL)).Register(mux)
-	admin.New(st, rt, cfg.AdminPassword).Register(mux)
+	proxy.New(rt, cfg.InternalAPIKey, proxy.WithBaseURL(openRouterBaseURL), proxy.WithClock(clock)).Register(mux)
+	admin.New(st, rt, cfg.AdminPassword, admin.WithNow(clock.Now)).Register(mux)
 	console := webui.Handler()
 	mux.Handle("/admin", console)
 	mux.Handle("/admin/", console)

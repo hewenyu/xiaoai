@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,11 +101,7 @@ func TestThroughputFallsBackToDataBytesWithoutUsage(t *testing.T) {
 	completed := "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null}}\n\n"
 	head := []string{frames[0], frames[2]}
 	tail := []string{pad, pad, pad, pad, completed, frames[5]}
-	dataBytes := 0
-	for _, frame := range append(append([]string{}, head...), tail...) {
-		dataBytes += len(frame) - len("data: ") - len("\n\n")
-	}
-	tokens := dataBytes / 4
+	tokens := dataPayloadBytes(append(append([]string{}, head...), tail...)...) / 4
 	if tokens < 64 {
 		t.Fatalf("估算的 Token 数只有 %d，不足以触发评估", tokens)
 	}
@@ -130,6 +127,49 @@ func TestThroughputFallsBackToDataBytesWithoutUsage(t *testing.T) {
 			}
 			h.expectCooldowns(want)
 		})
+	}
+}
+
+func TestMessageStartPlaceholderDoesNotMaskThroughputFallback(t *testing.T) {
+	frames := messageStream("p1")
+	text := "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
+		strings.Repeat("lorem ipsum ", 40) + "\"}}\n\n"
+	deltaWithoutUsage := "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+	for _, placeholder := range []int{0, 1} {
+		start := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_p1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":" +
+			strconv.Itoa(placeholder) + "}}}\n\n"
+		head := []string{start, frames[1]}
+		tail := []string{text, frames[3], deltaWithoutUsage, frames[5]}
+		tokens := dataPayloadBytes(append(append([]string{}, head...), tail...)...) / estimatedBytesPerOutputToken
+		if tokens < slaMinOutputTokens {
+			t.Fatalf("估算的 Token 数只有 %d，不足以触发评估", tokens)
+		}
+		atThreshold := time.Duration(float64(tokens) / 50 * float64(time.Second))
+		for _, tc := range []struct {
+			name       string
+			generation time.Duration
+			cooled     bool
+		}{
+			{"估算吞吐高于阈值", atThreshold - time.Second, false},
+			{"估算吞吐低于阈值", atThreshold + time.Second, true},
+		} {
+			t.Run(tc.name+"/占位 output_tokens="+strconv.Itoa(placeholder), func(t *testing.T) {
+				h := newHarness(t, withMinThroughput(100))
+				h.upstream.on("p1", h.generateOver(tc.generation, head, tail))
+
+				rec := h.post("/v1/messages", messagesBody)
+
+				expectStatus(t, rec, http.StatusOK)
+				want := map[router.EndpointKey]string{}
+				if tc.cooled {
+					want[key("p1", "fp8")] = reasonLowThroughput
+				}
+				h.expectCooldowns(want)
+				if log := h.lastLog(); log.Outcome != outcomeSuccess || log.PromptTokens != 12 || log.CompletionTokens != 0 {
+					t.Errorf("审计日志 = %+v，期望 success、PromptTokens 12、CompletionTokens 0", log)
+				}
+			})
+		}
 	}
 }
 

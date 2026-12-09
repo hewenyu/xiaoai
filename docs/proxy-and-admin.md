@@ -1,6 +1,6 @@
 # 代理与管理 API
 
-本文描述 `internal/proxy` 和 `internal/admin` 的契约。设计理由见 [SSE 预读与非 200 分级](../.agents/notes/implemented/architecture/2026-12-08-sse-frame-preread-failover-and-4xx-isolation.md)和[锁价](../.agents/notes/implemented/architecture/2026-12-08-pricing-overrides-and-water-filling-max-price.md)两篇决策记录。
+本文描述 `internal/proxy` 和 `internal/admin` 的契约。理由见 [SSE 预读与非 200 分级](../.agents/notes/implemented/architecture/2026-12-08-sse-frame-preread-failover-and-4xx-isolation.md)和[锁价](../.agents/notes/implemented/architecture/2026-12-08-pricing-overrides-and-water-filling-max-price.md)。
 
 ## `internal/proxy`
 
@@ -14,9 +14,9 @@
 | `POST /v1/responses` | `{BaseURL}/api/v1/responses` | `Authorization: Bearer` |
 | `GET /v1/models` | 不访问上游 | 同 `/v1/messages` |
 
-凭据经 `config.ConstantTimeEqual` 与 `INTERNAL_API_KEY` 比较。
+`Authorization` 头由 `config.BearerToken` 解析：`Bearer` 前缀不分大小写，令牌去掉首尾空白；`config.BearerHeader` 拼出发往上游的头。凭据经 `config.ConstantTimeEqual` 与 `INTERNAL_API_KEY` 比较。
 
-`GET /v1/models` 返回 `{"object":"list","data":[...]}`。`data` 每项的 `id` 是 `router.ActiveModels` 的 `alias`，`object` 是 `model`，`created` 是快照编译时刻的 Unix 秒，`owned_by` 是 `or-arbiter`；没有可用模型时 `data` 是 `[]`。
+`GET /v1/models` 返回 `{"object":"list","data":[...]}`。`data` 每项的 `id` 是 `router.ActiveModels` 的 `alias`，`object` 是 `model`，`created` 是快照编译时刻的 Unix 秒，`owned_by` 是 `or-arbiter`；没有可用模型或 `router.OpenRouterAPIKey()` 为空时 `data` 是 `[]`。
 
 ### 错误体
 
@@ -34,7 +34,7 @@
 
 ### 请求解析
 
-请求体解析成 `map[string]json.RawMessage`。顶层 `model` 必须是非空字符串，`stream` 必须是布尔值（缺省为 `false`），`max_tokens`（`/v1/messages`）或 `max_output_tokens`（`/v1/responses`）必须是不为负的整数，否则返回 `400`。
+请求体解析成 `map[string]json.RawMessage`。顶层 `model` 必须是非空字符串，`stream` 必须是布尔值（缺省为 `false`），`max_tokens`（`/v1/messages`）或 `max_output_tokens`（`/v1/responses`）缺省、为 `null` 或是不为负的整数，否则返回 `400`。
 
 传给 `router.SelectCandidates` 的 `RouteRequest`：
 
@@ -72,7 +72,7 @@
 
 ### 尝试与升舱
 
-按 `Selection.Candidates` 的顺序尝试，序号（hop）从 0 起。每次尝试有独立的 context 和一个时长为 `failover_ttft_ms` 的首包定时器，到点取消这次尝试。
+按 `Selection.Candidates` 的顺序尝试，序号（hop）从 0 起。每次尝试有独立的 context 和一个限时定时器，到点取消这次尝试。流式请求限时 `failover_ttft_ms`，非流式请求取它和 `nonStreamTimeout`（180 秒）中较大的。
 
 非 `200` 的响应从上到下判定，命中即止：
 
@@ -84,7 +84,7 @@
 | 其他 `4xx`，错误体的 `error.metadata.provider_name` 非空 | 是 | 换下一个候选 |
 | 其他 `4xx` | 否 | 结束，状态码不变，`X-Arbiter-Fail-Reason: client_error`；错误体是合法 JSON 时原样返回，否则换成本协议的错误体 |
 
-连接或读取错误、首包超时，以及下面两节里提交之前的失败，同样冷却并换下一个候选。这类失败发生时下游已经断开的，不冷却，请求结束。冷却时长是路由组的 `cooldown_sec`，冷却原因是 `internal/proxy/exchange.go` 的 `reason*` 常量。
+连接或读取错误、限时到点（`ttft_timeout`），以及下面两节里提交之前的失败，同样冷却并换下一个候选。这类失败发生时下游已经断开的，不冷却，请求结束。冷却时长是路由组的 `cooldown_sec`，冷却原因是 `internal/proxy/exchange.go` 的 `reason*` 常量。
 
 候选用尽时返回 `503`，`X-Arbiter-Attempted` 是发出的上游请求数，`X-Arbiter-Fail-Reason` 是 `all_candidates_failed`。
 
@@ -98,13 +98,13 @@
 - **握手帧。** `/v1/messages` 的 `message_start`、`message_delta`；`/v1/responses` 的 `response.created`、`response.in_progress`、`response.queued`；没有类型的帧。握手帧原样暂存。
 - **首包。** 其余的帧，包括 `message_start` 之后的 `message_stop` 和 `response.completed`。
 
-读到首包后调用首包定时器的 `Stop()`。下游已断开、`Stop()` 返回 `false`，或这次尝试的 context 已取消时不提交，按首包超时处理。否则提交：调用 `router.BindSession`，写响应头和 `200`，一次写出暂存的帧，之后逐帧转发并 `Flush`。超过 4 MiB 的帧分段转发。
+读到首包后调用限时定时器的 `Stop()`。下游已断开、`Stop()` 返回 `false`，或这次尝试的 context 已取消时不提交，按限时到点处理。否则提交：调用 `router.BindSession`，写响应头和 `200`，一次写出暂存的帧，之后逐帧转发并 `Flush`。超过 4 MiB 的帧分段转发。
 
 提交之后每次读上游都有 180 秒的空闲看门狗，到点取消这次尝试。提交之后的失败不换端点，不冷却。
 
 ### 非流式响应
 
-`stream` 为 `false` 时，在首包定时器内读完上游 `200` 的响应体（上限 32 MiB）并去掉首尾空白。它不是 JSON 对象，或顶层 `type` 是 `error`、`error` 非空、`status` 是 `failed` 时，按提交之前的失败处理。通过后按流式响应的规则提交，响应体是去掉首尾空白后的原始字节。
+`stream` 为 `false` 时，在限时内读完上游 `200` 的响应体（上限 32 MiB）并去掉首尾空白。它不是 JSON 对象，或顶层 `type` 是 `error`、`error` 非空、`status` 是 `failed` 时，按提交之前的失败处理。通过后按流式响应的规则提交，响应体是去掉首尾空白后的原始字节。
 
 ### 响应头
 
@@ -121,13 +121,13 @@
 
 ### 吞吐复盘
 
-流在终止事件（`message_stop`；`response.completed`、`response.incomplete`）之后正常结束时计算：
+终止事件（`message_stop`；`response.completed`、`response.incomplete`）和 `usage` 只读以空行结束的帧，跳过 `data` 不是 JSON 也不是 `[DONE]` 的帧和超过 32 MiB 的帧。流在终止事件之后正常结束时计算：
 
 ```
 净生成耗时 = 结束时刻 − 提交时刻 − 写下游与 Flush 的累计耗时
 ```
 
-输出 Token 数取流里最后一个 `usage.output_tokens`（在 `message_delta` 的 `usage` 或 `response.usage` 里），没有时取转发的 `data` 负载字节数除以 4。路由组的 `min_throughput_p90_tps` 大于 0、输出不少于 64 Token、净生成耗时不少于 500 毫秒，且吞吐低于 `min_throughput_p90_tps` 的一半时，端点以 `low_throughput_sla` 进冷却池。
+输出 Token 数取流里最后一个 `usage.output_tokens`（在 `message_delta` 的 `usage` 或 `response.usage` 里；`message_start` 的 `message.usage` 只取 `input_tokens`），没有时取转发的 `data` 负载字节数除以 4。路由组的 `min_throughput_p90_tps` 大于 0、输出不少于 64 Token、净生成耗时不少于 500 毫秒，且吞吐低于 `min_throughput_p90_tps` 的一半时，端点以 `low_throughput_sla` 进冷却池。
 
 ### 审计日志
 
@@ -141,7 +141,7 @@
 
 - `Origin` 是 `http://localhost` 或 `http://127.0.0.1`（可带端口）时，响应带 `Access-Control-Allow-Origin`（原值）、`Access-Control-Allow-Headers: Authorization, Content-Type`、`Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS` 和 `Vary: Origin`。
 - `OPTIONS` 请求不鉴权，返回 `204`。
-- 其他请求的 `Authorization: Bearer` 经 `config.ConstantTimeEqual` 与 `ADMIN_PASSWORD` 比较，不匹配返回 `401`。
+- 其他请求的 `Authorization: Bearer`（同[路由与鉴权](#路由与鉴权)）经 `config.ConstantTimeEqual` 与 `ADMIN_PASSWORD` 比较，不匹配返回 `401`。
 - 请求体上限 1 MiB。
 
 错误体是 `{"error":{"code":C,"message":M}}`：
@@ -166,13 +166,14 @@
 | `PUT /admin/api/groups/{id}`、`PUT /admin/api/groups` | 整体替换路由组。`id` 取路径、查询参数 `id` 或请求体的 `id`；两处不一致返回 `400` |
 | `DELETE /admin/api/groups/{id}`、`DELETE /admin/api/groups?id=` | 删除，返回 `{"deleted":true}` |
 | `POST /admin/api/groups/{id}/block-provider` | 请求体 `{"provider":"<slug>"}`，调用 `store.BlockProvider`，返回路由组 |
-| `POST /admin/api/refresh` | 调用 `router.Refresh`，返回 `compiled_at`、`next_wake_at`、`poll_interval_sec` 和 `groups`、`candidates`、`rejected`、`fetch_errors` 四个计数 |
-| `GET /admin/api/pools/live` | 返回 `compiled_at`、`next_wake_at`、`poll_interval_sec`、`now`、`pools`（`router.LivePools`）和 `cooldowns`（`router.ListCooldowns`） |
+| `POST /admin/api/refresh` | 调用 `router.Refresh`，返回 `compiled_at`、`next_wake_at`、`next_poll_at`、`poll_interval_sec` 和 `groups`、`candidates`、`rejected`、`fetch_errors` 四个计数 |
+| `GET /admin/api/pools/live` | 返回 `compiled_at`、`next_wake_at`、`next_poll_at`、`poll_interval_sec`、`now`、`pools`（`router.LivePools`）和 `cooldowns`（`router.ListCooldowns`） |
 | `DELETE /admin/api/cooldowns?key=`、`DELETE /admin/api/cooldowns/{id}` | `key` 是冷却键，`{id}` 是冷却键的 Base64 RawURL 编码（`cooldowns` 每项的 `id`）。调用 `router.ClearCooldown`，返回 `{"cleared":<bool>}` |
 | `GET /admin/api/logs` | `{"logs":[...]}`，内容是 `router.ListLogs` |
 
 - `openrouter_api_key_masked`：没有密钥时是空串，密钥不足 20 字节时是 `****`，否则是前 6 字节、`****`、后 4 字节。完整密钥不出现在任何响应里。
-- 路由组、路由池、冷却项和日志的 JSON 字段是 `internal/admin/handlers.go` 里各个 `*View` 类型的标签。没有元素的数组序列化成 `[]`，时刻是 UTC 的 RFC 3339 字符串。
+- 路由组、路由池、冷却项和日志的 JSON 字段是 `internal/admin/handlers.go` 里各个 `*View` 类型的标签。没有元素的数组序列化成 `[]`。快照、冷却和日志的时刻是 UTC RFC 3339 字符串；路由组的 `updated_at` 和 `schedule` 的 `valid_from`、`valid_until` 是 Unix 秒。`filters`、`schedule` 恒为对象，子字段按 `router.Filters`、`router.Schedule` 的 `omitempty` 省略。
+- `next_poll_at` 是轮询定时器下次触发的时刻（`LiveView.NextPollAt`），不轮询时为 `null`；`Recompile` 不改变它。
 - `POST`、`PUT` 路由组时，请求体里缺省的字段取 `decodeGroup` 里的默认值，不取已存记录的值。
 - 创建、更新、删除路由组和拉黑供应商成功后调用 `router.Recompile`。
-- `Refresh`、`Recompile` 返回的错误不改变状态码，写在响应的 `refresh_error` 字段。
+- `Refresh`、`Recompile` 返回的错误不改变状态码，写在响应的 `refresh_error`。

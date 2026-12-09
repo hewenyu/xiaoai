@@ -3,9 +3,12 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"io"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hewenyu/xiaoai/internal/openrouter"
 	"github.com/hewenyu/xiaoai/internal/router"
@@ -20,6 +23,12 @@ const (
 func aboveRedLine(s *setup) {
 	s.endpoints = []openrouter.Endpoint{endpoint("p1", "fp8", 60, 60), endpoint("p2", "fp8", 51, 10)}
 }
+
+func expiredSchedule(s *setup) {
+	s.group.Schedule.ValidUntil = ptr(newFakeClock().Now().Add(-time.Hour).Unix())
+}
+
+func invalidGroup(s *setup) { s.group.MaxDiscountRatio = 0 }
 
 func TestEmptyPoolReturns503WithoutCallingUpstream(t *testing.T) {
 	cases := []struct {
@@ -40,6 +49,14 @@ func TestEmptyPoolReturns503WithoutCallingUpstream(t *testing.T) {
 			`{"error":{"message":"未配置 OpenRouter 密钥","type":"budget_circuit_breaker","code":"no_discounted_endpoint"}}`, "未配置 OpenRouter 密钥"},
 		{"路由组停用", func(s *setup) { s.group.Enabled = false }, "/v1/messages", messagesBody,
 			`{"type":"error","error":{"type":"overloaded_error","message":"路由组已停用"}}`, "路由组已停用"},
+		{"messages 时间窗已过期", expiredSchedule, "/v1/messages", messagesBody,
+			`{"type":"error","error":{"type":"overloaded_error","message":"路由组不在生效时间窗内"}}`, "路由组不在生效时间窗内"},
+		{"responses 时间窗已过期", expiredSchedule, "/v1/responses", responsesBody,
+			`{"error":{"message":"路由组不在生效时间窗内","type":"budget_circuit_breaker","code":"no_discounted_endpoint"}}`, "路由组不在生效时间窗内"},
+		{"messages 路由组配置不合法", invalidGroup, "/v1/messages", messagesBody,
+			`{"type":"error","error":{"type":"overloaded_error","message":"路由组配置不合法"}}`, "路由组配置不合法"},
+		{"responses 路由组配置不合法", invalidGroup, "/v1/responses", responsesBody,
+			`{"error":{"message":"路由组配置不合法","type":"budget_circuit_breaker","code":"no_discounted_endpoint"}}`, "路由组配置不合法"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -170,6 +187,7 @@ func TestProviderLevelFailuresCoolDownAndFailOver(t *testing.T) {
 				t.Errorf("下游收到的流不是顺位 2 的流：%s", got)
 			}
 			h.expectCooldowns(map[router.EndpointKey]string{key("p1", "fp8"): tc.reason})
+			h.expectCooldownRemaining(key("p1", "fp8"), defaultSetup().group.CooldownSec)
 			if got := h.upstream.tags(); len(got) != 2 || got[0] != "p1" || got[1] != "p2" {
 				t.Errorf("上游请求 = %v，期望 [p1 p2]", got)
 			}
@@ -250,8 +268,13 @@ func TestAllCandidatesFailedReturns503(t *testing.T) {
 				key("p1", "fp8"):  "upstream_status_500",
 				key("p2", "fp16"): "upstream_status_429",
 			})
-			if log := h.lastLog(); log.Outcome != "all_candidates_failed" || log.Attempts != 3 {
+			log := h.lastLog()
+			if log.Outcome != "all_candidates_failed" || log.Attempts != 3 || log.StatusCode != http.StatusServiceUnavailable {
 				t.Errorf("审计日志 = %+v", log)
+			}
+			if log.Hop != 2 || log.ModelID != modelID || log.ProviderTag != "p3" || log.Quantization != openrouter.QuantizationUnknown ||
+				math.Abs(log.DiscountRatio-0.3) > 1e-9 {
+				t.Errorf("审计日志没有保留末跳候选：%+v，期望 Hop 2、p3、unknown、折扣 0.3", log)
 			}
 		})
 	}
@@ -306,28 +329,83 @@ func TestBufferedResponses(t *testing.T) {
 		})
 	}
 
-	t.Run("响应体迟迟不来时超时升舱", func(t *testing.T) {
-		h := newHarness(t)
-		sent := make(chan struct{})
-		h.upstream.on("p1", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte("\n"))
-			w.(http.Flusher).Flush()
-			close(sent)
-			h.upstream.hold(r)
+	for _, tc := range []struct {
+		name           string
+		failoverTTFTMs int
+		limit          time.Duration
+	}{
+		{"响应体 180 秒不来时超时升舱", int(testTTFT / time.Millisecond), nonStreamTimeout},
+		{"failover_ttft_ms 超过 180 秒时以它为准", 200_000, 200 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, func(s *setup) { s.group.FailoverTTFTMs = tc.failoverTTFTMs })
+			sent := make(chan struct{})
+			h.upstream.on("p1", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte("\n"))
+				w.(http.Flusher).Flush()
+				close(sent)
+				h.upstream.hold(r)
+			})
+			h.upstream.on("p2", respond(http.StatusOK, okBody))
+			go func() {
+				<-sent
+				h.clock.await(t, tc.limit, 1).fire()
+			}()
+
+			rec := h.post("/v1/messages", nonStream)
+
+			expectStatus(t, rec, http.StatusOK)
+			expectHeader(t, rec, headerHop, "1")
+			h.expectCooldowns(map[router.EndpointKey]string{key("p1", "fp8"): reasonTTFTTimeout})
+			if got := h.clock.count(testTTFT); got != 0 {
+				t.Errorf("非流式请求起了 %d 个 %v 的定时器，期望 0 个", got, testTTFT)
+			}
 		})
-		h.upstream.on("p2", respond(http.StatusOK, okBody))
-		go func() {
-			<-sent
-			h.clock.await(t, testTTFT, 1).fire()
-		}()
+	}
+}
 
-		rec := h.post("/v1/messages", nonStream)
+func TestNonStreamGenerationOutlivesFirstPacketTimeout(t *testing.T) {
+	const generation = 5 * time.Second
+	if generation <= testTTFT {
+		t.Fatalf("生成耗时 %v 必须大于 failover_ttft_ms %v", generation, testTTFT)
+	}
+	for _, tc := range []struct{ path, request, reply string }{
+		{"/v1/messages", `{"model":"sonnet-cheap","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}`,
+			`{"id":"msg_1","type":"message","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":3,"output_tokens":2}}`},
+		{"/v1/responses", `{"model":"sonnet-cheap","stream":false,"input":"hi"}`,
+			`{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":2}}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			h := newHarness(t)
+			h.upstream.on("p1", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, "\n")
+				w.(http.Flusher).Flush()
+				h.clock.elapse(generation)
+				_, _ = io.WriteString(w, tc.reply)
+			})
+			h.upstream.on("p2", respond(http.StatusOK, `{"id":"from-p2"}`))
 
-		expectStatus(t, rec, http.StatusOK)
-		expectHeader(t, rec, headerHop, "1")
-		h.expectCooldowns(map[router.EndpointKey]string{key("p1", "fp8"): reasonTTFTTimeout})
-	})
+			rec := h.post(tc.path, tc.request)
+
+			expectStatus(t, rec, http.StatusOK)
+			if got := rec.Body.String(); got != tc.reply {
+				t.Errorf("响应体 = %q，期望顺位 1 的 %q", got, tc.reply)
+			}
+			expectHeader(t, rec, headerHop, "0")
+			expectHeader(t, rec, headerProvider, "p1")
+			h.expectCooldowns(nil)
+			if got := h.upstream.tags(); len(got) != 1 || got[0] != "p1" {
+				t.Errorf("上游请求 = %v，期望只请求 p1 一次", got)
+			}
+			log := h.lastLog()
+			if log.Outcome != outcomeSuccess || log.Hop != 0 || log.Attempts != 1 || log.TTFTMs != generation.Milliseconds() ||
+				log.PromptTokens != 3 || log.CompletionTokens != 2 {
+				t.Errorf("审计日志 = %+v", log)
+			}
+		})
+	}
 }
 
 func TestGzipFromUpstreamIsDecodedByTransport(t *testing.T) {

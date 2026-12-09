@@ -8,7 +8,7 @@
 |---|---|
 | `cmd/or-arbiter` | 进程入口：读环境变量、装配路由、监听、优雅关停 |
 | `internal/webui` | 托管内嵌的管理台静态文件 |
-| `internal/config` | 解析环境变量；密钥的定长摘要常量时间比较 |
+| `internal/config` | 解析环境变量；密钥的定长摘要常量时间比较；解析和拼出 `Authorization: Bearer` 头 |
 | `internal/store` | SQLite 持久化：设置项和路由组 |
 | `internal/openrouter` | `/endpoints` 客户端、分时价格求值、`max_price` 计算 |
 | `internal/router` | 内存路由表快照、选路排序、冷却池、会话粘性、审计日志 |
@@ -23,7 +23,7 @@
 
 `run()` 用 `config.Load(os.Getenv)` 读环境变量，缺少必填变量时返回错误，进程退出。
 
-`newApp(ctx, cfg, openRouterBaseURL)` 依次：`store.Open` 打开数据库；用 `openrouter.NewClient` 构造 `router.New`，轮询的错误写进程日志；调用 `router.Start`，它返回的错误只写日志，`openrouter_api_key` 为空时进程照常启动；在一个 `http.ServeMux` 上注册全部路由。
+`newApp(ctx, cfg, openRouterBaseURL, clock)` 依次：`store.Open` 打开数据库；用 `openrouter.NewClient` 构造 `router.New`，轮询的错误写进程日志；调用 `router.Start`，它返回的错误只写日志，`openrouter_api_key` 为空时进程照常启动；在一个 `http.ServeMux` 上注册全部路由。路由器、代理和管理 API 共用 `clock`，`run()` 传入 `router.SystemClock()`。
 
 `newServer()` 返回的 `http.Server` 的 `ReadHeaderTimeout` 是 10 秒，不设 `ReadTimeout` 和 `WriteTimeout`。
 

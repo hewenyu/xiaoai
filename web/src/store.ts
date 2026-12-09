@@ -177,25 +177,24 @@ function rollbackEnabled(id: number) {
   if (baseline !== undefined) setLocalEnabled(id, baseline);
 }
 
-/**
- * 写回服务器对第 `seq` 次修改的 `200` 响应。没被后来的修改取代时整体替换并返回 `true`；
- * 被取代时只记下服务器确认的 `enabled`（不早于已记下的确认），后来的修改都已结束时把开关拨到这个位置。
- */
 function applyUpdatedGroup(id: number, seq: number, updated: Group): boolean {
   if (groupSeq.get(id) === seq) {
-    confirmedSeq.set(id, seq);
     replaceExistingGroup(updated);
+    confirmedSeq.set(id, groupRevision(id));
     return true;
   }
-  if (confirmedEnabled.has(id) && seq >= (confirmedSeq.get(id) ?? 0)) {
+  if (confirmedEnabled.has(id) && seq > (confirmedSeq.get(id) ?? 0)) {
     confirmedSeq.set(id, seq);
     confirmedEnabled.set(id, updated.enabled);
-    if (!pendingSeq.has(id)) setLocalEnabled(id, updated.enabled);
+    groupsVersion += 1;
+    if (!pendingSeq.has(id)) {
+      bumpGroup(id);
+      setLocalEnabled(id, updated.enabled);
+    }
   }
   return false;
 }
 
-/** 记下第 `seq` 次修改在途，`task` 结束时若它仍是最近一次修改就清掉。 */
 async function tracked<T>(id: number, seq: number, task: () => Promise<T>): Promise<T> {
   const startedIn = session;
   pendingSeq.set(id, seq);
@@ -331,13 +330,22 @@ export async function loadGroups(): Promise<Group[] | undefined> {
     if (!loaded || startedIn !== session) return loaded;
     if (groupsVersion === versionAtStart) {
       groupsLoaded = true;
-      confirmedEnabled.clear();
-      confirmedSeq.clear();
+      const currentById = new Map(groups().map((item) => [item.id, item]));
+      const loadedIds = new Set(loaded.map((item) => item.id));
+      for (const id of [...confirmedEnabled.keys()]) if (!loadedIds.has(id)) confirmedEnabled.delete(id);
+      for (const id of [...confirmedSeq.keys()]) if (!loadedIds.has(id)) confirmedSeq.delete(id);
       for (const group of loaded) {
-        confirmedEnabled.set(group.id, group.enabled);
-        confirmedSeq.set(group.id, groupRevision(group.id));
+        if (!pendingSeq.has(group.id)) {
+          confirmedEnabled.set(group.id, group.enabled);
+          confirmedSeq.set(group.id, groupRevision(group.id));
+        } else if (!confirmedEnabled.has(group.id)) confirmedEnabled.set(group.id, group.enabled);
       }
-      groups.set(loaded);
+      groups.set(
+        loaded.map((group) => {
+          const local = pendingSeq.has(group.id) ? currentById.get(group.id) : undefined;
+          return local ? { ...group, enabled: local.enabled } : group;
+        }),
+      );
     } else if (!groupsLoaded) return loadGroups();
     return loaded;
   });
@@ -354,9 +362,10 @@ export async function setGroupEnabled(id: number, enabled: boolean) {
   setLocalEnabled(id, enabled);
   try {
     await tracked(id, seq, async () => {
+      const confirmedAtStart = confirmedSeq.get(id) ?? 0;
       const latest = (await request((api) => api.listGroups()))?.find((item) => item.id === id);
       if (!latest || startedIn !== session || groupSeq.get(id) !== seq) return;
-      if (seq > (confirmedSeq.get(id) ?? 0)) confirmedEnabled.set(id, latest.enabled);
+      if ((confirmedSeq.get(id) ?? 0) === confirmedAtStart) confirmedEnabled.set(id, latest.enabled);
       const updated = await request((api) => api.replaceGroup(id, { ...payloadOf(latest), enabled }));
       if (!updated || startedIn !== session || !applyUpdatedGroup(id, seq, updated)) return;
       reportRefreshError(updated.refresh_error);

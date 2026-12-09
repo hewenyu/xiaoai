@@ -1,0 +1,61 @@
+{
+  "//": "scripts/governance/ratchet-baseline.mjs 的规则。三条规则的基线都是空的：出现一处匹配，make lint-docs 就失败。规则默认按行匹配，带 multiline 的规则匹配整个文件；mustMatch、mustNotMatch 是每次运行都执行的自测。不删除已记录的规则，停用时改成 { \"id\": ..., \"retired\": \"<原因>\" }。",
+  "baseline": "scripts/governance/ratchet.baseline.json",
+  "rules": [
+    {
+      "id": "no-sqlite-foreign-keys",
+      "pattern": "\\bFOREIGN\\s+KEY\\b|\\bREFERENCES\\b|\\bforeign_keys\\s*(?:=\\s*(?:1|on|true)\\b|\\(\\s*(?:1|on|true)\\s*\\))",
+      "flags": "i",
+      "multiline": true,
+      "include": ["internal/store/**"],
+      "allowEmpty": true,
+      "mustMatch": [
+        "FOREIGN KEY (group_id) REFERENCES groups(id)",
+        "group_id INTEGER NOT NULL references groups(id),",
+        "foreign  key (key_id)",
+        "_pragma=foreign_keys(1)",
+        "PRAGMA foreign_keys = ON;"
+      ],
+      "mustNotMatch": [
+        "group_id INTEGER NOT NULL,",
+        "CREATE INDEX idx_usage_key ON usage(key_id);",
+        "_pragma=foreign_keys(0)"
+      ],
+      "message": "SQLite 表不使用外键，也不打开 foreign_keys：关联由应用层维护，DSN 固定 foreign_keys(0)。"
+    },
+    {
+      "id": "no-dataplane-disk-or-db",
+      "pattern": "[\"`](?:github\\.com/hewenyu/xiaoai/internal/store|database/sql|modernc\\.org/sqlite)(?:[\"`]|/)|\\bos\\.(?:Open|OpenFile|Create|CreateTemp|WriteFile|ReadFile|ReadDir|Mkdir|MkdirAll|MkdirTemp|Remove|RemoveAll|Rename|Stat|Lstat|Chmod|Chown|Truncate|Symlink|Link|DirFS)",
+      "include": ["internal/proxy/**", "internal/router/**"],
+      "exclude": ["**/*_test.go"],
+      "allowEmpty": true,
+      "mustMatch": [
+        "\t\"github.com/hewenyu/xiaoai/internal/store\"",
+        "import \"database/sql\"",
+        "\t_ \"modernc.org/sqlite\"",
+        "f, err := os.Open(path)",
+        "if err := os.WriteFile(name, body, 0o600); err != nil {",
+        "os.MkdirAll(dir, 0o755)",
+        "\t`database/sql`",
+        "\t\"database/sql/driver\"",
+        "os.Remove(p)",
+        "_ , err := os.Stat(p)"
+      ],
+      "mustNotMatch": [
+        "\t\"github.com/hewenyu/xiaoai/internal/pricing\"",
+        "addr := os.Getenv(\"LISTEN_ADDR\")",
+        "pos.Open(order)"
+      ],
+      "message": "数据面（internal/proxy、internal/router）不读写磁盘和数据库：只读内存快照，持久化交给控制面。"
+    },
+    {
+      "id": "no-raw-constant-time-compare",
+      "pattern": "[\"`]crypto/subtle[\"`]|\\bConstantTimeCompare\\b",
+      "include": ["cmd/**", "internal/**"],
+      "exclude": ["internal/config/**", "**/*_test.go"],
+      "mustMatch": ["if subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1 {", "\ts \"crypto/subtle\""],
+      "mustNotMatch": ["sum := sha256.Sum256([]byte(token))", "// constant time compare"],
+      "message": "internal/config 之外不导入 crypto/subtle、不调用 ConstantTimeCompare：两侧先取 SHA-256，再比较定长摘要；比较函数只放在 internal/config。"
+    }
+  ]
+}

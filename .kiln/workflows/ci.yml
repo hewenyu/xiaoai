@@ -1,0 +1,53 @@
+name: ci
+on:
+  push:
+    branches: [master]
+  pull_request: {}
+  workflow_dispatch: {}
+jobs:
+  governance:
+    runs-on: linux/arm64
+    container: docker.io/library/node@sha256:b7087bc4d973034b30854b378ba107f9fab622b47514cb7e2592e41b8bab8d49
+    inputs: ["**"]
+    timeout-minutes: 5
+    steps:
+      - name: 文档字数预算、决策记录格式、链接、文档归属和 Ratchet 门禁
+        run: make lint-docs
+  test:
+    runs-on: linux/arm64
+    container: docker.io/library/golang@sha256:2920bb124f1a2e12a1d39f0cab756ae0068441ee1da7655dec7f5e374944095b
+    inputs: ["**"]
+    network: true
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: "0"
+    toolcache:
+      - { name: gomod, env: GOMODCACHE }
+      - { name: gocache, env: GOCACHE }
+    timeout-minutes: 15
+    steps:
+      - name: go.mod 是否整洁
+        run: go mod tidy -diff
+      - name: vet
+        run: go vet ./...
+      - name: race tests
+        # go test -race 在 Linux 上要求 cgo；只有这一步打开，产物由 build job 以 CGO_ENABLED=0 构建。
+        run: CGO_ENABLED=1 go test -race ./...
+  build:
+    runs-on: linux/arm64
+    container: docker.io/library/golang@sha256:2920bb124f1a2e12a1d39f0cab756ae0068441ee1da7655dec7f5e374944095b
+    network: true
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: "0"
+    toolcache:
+      - { name: gomod, env: GOMODCACHE }
+      - { name: gocache, env: GOCACHE }
+    timeout-minutes: 10
+    steps:
+      - name: 构建 Linux ARM64 二进制
+        run: |
+          make build VERSION=${{ github.sha }}
+          sha256sum dist/local/or-arbiter
+    outputs:
+      bin: dist/local/

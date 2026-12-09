@@ -1,0 +1,15 @@
+.DS_Store
+/dist/
+/or-arbiter
+*.test
+*.db
+*.db-wal
+*.db-shm
+.claude/*
+!.claude/skills/
+/node_modules/
+/web/.nsh/
+/internal/webui/dist/admin/*
+!/internal/webui/dist/admin/index.html
+/.env
+/.env.*

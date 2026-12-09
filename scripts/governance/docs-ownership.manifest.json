@@ -1,0 +1,40 @@
+{
+  "//": "路径到文档的归属（docs-context.mjs 读取）。改左边的路径时，docs 是要核对并更新的现状文档，read 是动手前要读的背景。所有路径相对仓库根目录。",
+  "version": 1,
+  "roles": {
+    "doc-steward": ["docs/AGENTS.md", ".agents/notes/README.md"],
+    "reviewer": [".kiln/agent/review.md", "AGENTS.md"]
+  },
+  "owners": [
+    {
+      "id": "entrypoint",
+      "paths": ["cmd/**"],
+      "exclude": ["**/*_test.go"],
+      "docs": ["docs/architecture.md", "README.md"]
+    },
+    {
+      "id": "internal-modules",
+      "paths": ["internal/**"],
+      "exclude": ["**/*_test.go"],
+      "docs": ["docs/architecture.md"],
+      "read": [
+        ".agents/notes/proposed/architecture/2026-12-08-pricing-overrides-and-water-filling-max-price.md",
+        ".agents/notes/proposed/architecture/2026-12-08-two-tier-cluster-anchor-routing-and-sqlite-dsn.md",
+        ".agents/notes/proposed/architecture/2026-12-08-sse-frame-preread-failover-and-4xx-isolation.md",
+        ".agents/notes/proposed/architecture/2026-12-08-nsh-web-embed-and-admin-api-contracts.md"
+      ]
+    },
+    {
+      "id": "governance",
+      "paths": ["scripts/governance/**"],
+      "docs": ["docs/AGENTS.md", "docs/architecture.md", ".agents/notes/README.md"],
+      "read": [".agents/notes/implemented/process/2026-12-08-dsh-osc-governance-and-kiln-ci.md"]
+    },
+    {
+      "id": "kiln-ci",
+      "paths": [".kiln/**", "Makefile"],
+      "docs": ["docs/architecture.md", "README.md"],
+      "read": [".agents/notes/implemented/process/2026-12-08-dsh-osc-governance-and-kiln-ci.md"]
+    }
+  ]
+}

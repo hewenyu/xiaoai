@@ -1,0 +1,53 @@
+{
+  "skills": {
+    "adversarial-review": {
+      "commit": "1ebaad0374369878dfcd6d5536b53bdedef2001a",
+      "computedHash": "0387b414309c02c096ca812dc175219ef81eeae8cfedd28fa3a14ccc6c723bc8",
+      "installMode": "copy",
+      "skillPath": "skills/adversarial-review/SKILL.md",
+      "source": "hewenyu/dsh-osc",
+      "sourceType": "github"
+    },
+    "doc-stewardship": {
+      "commit": "1ebaad0374369878dfcd6d5536b53bdedef2001a",
+      "computedHash": "27ded580295fb99ccf44e66e68ad58bfee78a387172bc5e3ab7e21fd1df00d9e",
+      "installMode": "copy",
+      "skillPath": "skills/doc-stewardship/SKILL.md",
+      "source": "hewenyu/dsh-osc",
+      "sourceType": "github"
+    },
+    "nsh": {
+      "commit": "3426d8d75630464032cfadfd91b6b58ac42b08f6",
+      "computedHash": "9a123f36c797f86321507b785422d49fdabacf606f27f2f304744baccbdb0990",
+      "installMode": "copy",
+      "skillPath": "skills/nsh/SKILL.md",
+      "source": "longbridge/nsh",
+      "sourceType": "github"
+    },
+    "nsh-design-guides": {
+      "commit": "3426d8d75630464032cfadfd91b6b58ac42b08f6",
+      "computedHash": "075290de80d91c8b085d30eef4ce71c66575aa8f96125f4f1b0e9b147dbf90f6",
+      "installMode": "copy",
+      "skillPath": "skills/nsh-design-guides/SKILL.md",
+      "source": "longbridge/nsh",
+      "sourceType": "github"
+    },
+    "sustainable-engineering": {
+      "commit": "1ebaad0374369878dfcd6d5536b53bdedef2001a",
+      "computedHash": "b2a9ff9266fad666ad48c16208260da3b239fd848f68187d2f6b5a6e378e0fa4",
+      "installMode": "copy",
+      "skillPath": "skills/sustainable-engineering/SKILL.md",
+      "source": "hewenyu/dsh-osc",
+      "sourceType": "github"
+    },
+    "unslop": {
+      "commit": "1ebaad0374369878dfcd6d5536b53bdedef2001a",
+      "computedHash": "21bb706fa09b931d77e5f459731205fc3999392dc7672fca7d99f7c25fc5598f",
+      "installMode": "copy",
+      "skillPath": "skills/unslop/SKILL.md",
+      "source": "hewenyu/dsh-osc",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

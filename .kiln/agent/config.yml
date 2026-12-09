@@ -1,0 +1,15 @@
+version: 1
+agent: codex
+requirements:
+  tools: [go, node]
+review:
+  instructions: .kiln/agent/review.md
+  max_concurrency: 1
+  timeout: 45m
+  required_platforms:
+    - id: any
+      any_of:
+        - { os: macos, arch: arm64 }
+        - { os: linux, arch: amd64 }
+  triggers: { pull_request: true, manual: true }
+  publish: { review_comments: true }

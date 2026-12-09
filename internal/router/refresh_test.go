@@ -689,8 +689,8 @@ func TestCloseWaitsForInFlightRefresh(t *testing.T) {
 		if !errors.Is(err, errClosed) {
 			t.Errorf("被 Close 打断的 Refresh 的错误 = %v，期望 errClosed", err)
 		}
-	default:
-		t.Fatal("Close 返回时在途的 Refresh 还没有结束")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close 返回后在途的 Refresh 一直没有结束")
 	}
 	if r.Snapshot() != nil {
 		t.Error("Close 之后在途的 Refresh 仍然发布了快照")

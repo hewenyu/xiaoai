@@ -852,7 +852,7 @@ func TestGlobalConfigValidate(t *testing.T) {
 
 func TestOutOfRangeDurationsNeverReachTimersOrSticky(t *testing.T) {
 	global := baseGlobal()
-	global.PollIntervalSec, global.StickyTTLSec = math.MaxInt, math.MaxInt
+	global.PollIntervalSec, global.StickyTTLSec = math.MaxInt, 18446744074
 	h := newHarness(t, start, global, baseGroup("smart", ModelCandidate{modelA, 1}))
 	h.fetcher.set(modelA, flat("p100", "fp16", 100))
 

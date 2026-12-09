@@ -1,18 +1,20 @@
 # 定价、存储与选路
 
-本文描述 `internal/config`、`internal/store`、`internal/openrouter`、`internal/router` 四个包的契约。设计理由见[存储与选路的决策记录](../.agents/notes/implemented/architecture/2026-12-08-two-tier-cluster-anchor-routing-and-sqlite-dsn.md)。
+本文描述 `internal/config`、`internal/store`、`internal/openrouter`、`internal/router` 的契约。理由见[存储与选路](../.agents/notes/implemented/architecture/2026-12-08-two-tier-cluster-anchor-routing-and-sqlite-dsn.md)、[锁价](../.agents/notes/implemented/architecture/2026-12-08-pricing-overrides-and-water-filling-max-price.md)。
 
 依赖方向：`store` 导入 `router`，`router` 导入 `openrouter`。
 
 ## `internal/config`
 
-`Load(getenv)` 读[环境变量](architecture.md#环境变量)表里的变量，返回 `Config`。值为空或只含空白时，`LISTEN_ADDR`、`DB_PATH` 取默认值，`INTERNAL_API_KEY`、`ADMIN_PASSWORD` 返回带变量名的错误。
+`Load(getenv)` 读[环境变量](architecture.md#环境变量)，返回 `Config`。值为空或只含空白时，`LISTEN_ADDR`、`DB_PATH` 取默认值，`INTERNAL_API_KEY`、`ADMIN_PASSWORD` 返回带变量名的错误。
 
-`ConstantTimeEqual(got, want)` 对两侧各取 SHA-256，用 `subtle.ConstantTimeCompare` 比较两个 32 字节摘要。任一侧是空串时返回 `false`。
+`ConstantTimeEqual(got, want)` 对两侧各取 SHA-256，用 `subtle.ConstantTimeCompare` 比较两个摘要。任一侧是空串时返回 `false`。
+
+`BearerToken`、`BearerHeader` 见[路由与鉴权](proxy-and-admin.md#路由与鉴权)。
 
 ## `internal/store`
 
-`Open(ctx, path)` 用 `modernc.org/sqlite` 打开数据库。DSN 的参数是常量 `dsnPragmas`（`internal/store/store.go`），连接数固定为 1。打开后依次：确认 `PRAGMA journal_mode` 是 `wal`，否则返回错误；建表；写入缺失的默认设置项。`path` 为空或含 `?`、`#` 时返回错误。
+`Open(ctx, path)` 用 `modernc.org/sqlite` 打开数据库。DSN 的参数是常量 `dsnPragmas`（`internal/store/store.go`），连接数固定为 1。再确认 `PRAGMA journal_mode` 是 `wal`，否则返回错误；建表；写入缺失的默认设置项。`path` 为空或含 `?`、`#` 时返回错误。
 
 表结构在常量 `schema`，没有外键：
 
@@ -36,9 +38,9 @@
 
 `BlockProvider(groupID, slug)` 在一个事务里读出黑名单、追加归一化后的 `slug`、写回；`slug` 已存在时不写。
 
-`RouterConfig` 在一个事务里读出设置和全部路由组，`*Store` 以它实现 `router.ConfigSource`。
+`RouterConfig` 在一个事务里读出设置和全部路由组；`*Store` 是 `router.ConfigSource`。
 
-错误：记录不存在返回 `ErrNotFound`，`alias` 冲突返回 `ErrAliasConflict`，校验失败的错误满足 `errors.Is(err, router.ErrInvalidConfig)`。
+记录不存在返回 `ErrNotFound`，`alias` 冲突返回 `ErrAliasConflict`，校验失败满足 `errors.Is(err, router.ErrInvalidConfig)`。
 
 ## `internal/openrouter`
 
@@ -104,13 +106,13 @@ M_c  = min(C_out, B − 4·M_p)
 
 ## `internal/router`
 
-`New(source, fetcher, opts...)` 接受 `ConfigSource`、`EndpointFetcher`（`*openrouter.Client` 满足它）和可选的 `WithClock`；`Clock` 提供 `Now` 和 `AfterFunc`。
+`New(source, fetcher, opts...)` 接受 `ConfigSource`、`EndpointFetcher`（`*openrouter.Client` 满足它）和可选的 `WithClock`；`Clock` 提供 `Now` 和 `AfterFunc`，`SystemClock()` 返回系统时钟。
 
 ### 刷新与唤醒
 
 - `Refresh(ctx)` 读配置，对启用且合法的路由组的候选模型去重后拉取 `/endpoints`（并发 4），编译 `Snapshot` 并经 `atomic.Pointer` 发布。配置加载失败时返回错误，快照不变。某个模型拉取失败时沿用它上一轮的端点，快照照常发布，返回各模型错误的合并。
-- `Recompile(ctx)` 与 `Refresh` 的区别是只拉取还没有成功拉取过的候选模型，其余用缓存的端点。两者不并发执行。
-- `Start(ctx)` 执行一次 `Refresh`，之后每 `poll_interval_sec` 秒一次，轮询的错误交给 `WithRefreshErrorHandler` 的函数；`ctx` 取消后不再轮询。`Close()` 停止轮询和边界定时器，等在途的 `Refresh`、`Recompile` 结束；之后两者返回错误，不读配置源，不拉取。
+- `Recompile(ctx)` 只拉取没成功拉取过的候选模型，其余用缓存的端点，不与 `Refresh` 并发执行。
+- `Start(ctx)` 执行一次 `Refresh`，之后每 `poll_interval_sec` 秒一次，轮询的错误交给 `WithRefreshErrorHandler`；`ctx` 取消后不再轮询。`Close()` 停止轮询和边界定时器，等在途的 `Refresh`、`Recompile` 结束；之后两者返回错误，不读配置、不拉取。
 - 每次发布快照时重设边界定时器。候选唤醒点是未来 7 天内每个边界 `T_b` 的 `T_b − G` 和 `T_b`，边界来自端点的 override 窗口和路由组的规则时间窗，`G` 是该组的 `grace_buffer_sec`。定时器取严格晚于 `now` 的最早一个；到点后用缓存的配置和端点重编译，不读配置源，不拉取。
 
 ### 规则时间窗
@@ -142,7 +144,7 @@ M_c  = min(C_out, B − 4·M_p)
 
 | 错误 | 条件 |
 |---|---|
-| `ErrNoSnapshot` | 还没有发布过快照 |
+| `ErrNoSnapshot` | 没有发布过快照 |
 | `ErrUnknownModel` | `Model` 不是任何路由组的 `alias` |
 | `ErrGroupInvalid` | 路由组或全局设置不合法 |
 | `ErrGroupDisabled` | 路由组停用 |
@@ -161,7 +163,8 @@ M_c  = min(C_out, B − 4·M_p)
 ### 粘性、冷却、日志与看板
 
 - `BindSession(alias, sessionID, key)` 写 Sticky 缓存，TTL 是 `sticky_ttl_sec`，为 0 时不写。`NormalizeSessionID` 把超过 256 字节、含控制字符或非法 UTF-8 的 `session_id` 换成 SHA-256 十六进制摘要；空串不参与粘性。缓存容量 `DefaultStickyCapacity`，写入时先清队首的过期记录，仍满则淘汰最早写入的。
-- `MarkCooldown(key, d, reason)`、`IsCoolingDown(key)`、`ClearCooldown(key)`、`ListCooldowns(now)` 操作冷却池。重复标记只延长冷却；延长时 `CooldownEntry.Reason` 换成新的 `reason`。
-- `AppendLog(AuditEntry)` 写入容量 200 的环形缓冲区。它的字符串字段和冷却的 `reason` 截断到 256 字节（不切断 UTF-8 字符）并用 `strings.Clone` 复制。`ListLogs()` 返回副本，最新的在前。
-- `ActiveModels(now)` 返回启用、合法、规则时间窗生效且至少有一个未冷却候选的路由组，按 `alias` 升序。
-- `LivePools(now)` 返回快照的编译时刻、下一个唤醒点和每个路由组的 `PoolView`（带 `GroupID`）：按无约束请求排出的升舱阶梯（`Rank` 从 1 起），冷却中的候选排在后面（`Rank` 为 0，带剩余秒数和 `CooldownReason`），每项带 `ClosingInSec`（没有涨价边界时为 `nil`）；另有 `Rejected` 和 `FetchErrors`。
+- `MarkCooldown(key, d, reason)`、`IsCoolingDown(key)`、`ClearCooldown(key)`、`ListCooldowns(now)` 操作冷却池。重复标记只延长冷却，延长时 `CooldownEntry.Reason` 换成新值。
+- `AppendLog(AuditEntry)` 写入容量 200 的环形缓冲区。字符串字段和冷却的 `reason` 截断到 256 字节（不切断 UTF-8 字符）并用 `strings.Clone` 复制。`ListLogs()` 返回副本，新的在前。
+- `ActiveModels(now)` 返回启用、合法、规则时间窗生效且有未冷却候选的路由组，按 `alias` 升序。
+- `OpenRouterAPIKey()` 返回快照的 `openrouter_api_key`，无快照时为空串。
+- `LivePools(now)` 返回快照的编译时刻、下一个唤醒点、下次轮询时刻 `NextPollAt`（不轮询时为零值）、`PollIntervalSec` 和每个路由组的 `PoolView`（带 `GroupID`）：按无约束请求排出的升舱阶梯（`Rank` 从 1 起），冷却中的候选排在后面（`Rank` 为 0，带剩余秒数和 `CooldownReason`），每项带 `ClosingInSec`（无涨价边界时为 `nil`）；另有 `Rejected` 和 `FetchErrors`。

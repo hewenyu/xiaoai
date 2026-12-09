@@ -34,9 +34,11 @@ type PoolView struct {
 }
 
 type LiveView struct {
-	CompiledAt time.Time
-	NextWake   *time.Time
-	Pools      []PoolView
+	CompiledAt      time.Time
+	NextWake        *time.Time
+	NextPollAt      time.Time
+	PollIntervalSec int
+	Pools           []PoolView
 }
 
 func (s *Snapshot) NextWake() (time.Time, bool) { return s.nextWake, s.hasWake }
@@ -63,11 +65,14 @@ func (r *Router) ActiveModels(now time.Time) []ActiveModel {
 }
 
 func (r *Router) LivePools(now time.Time) LiveView {
+	view := LiveView{NextPollAt: r.scheduledPoll()}
 	snap := r.snapshot.Load()
 	if snap == nil {
-		return LiveView{}
+		return view
 	}
-	view := LiveView{CompiledAt: snap.compiledAt, Pools: make([]PoolView, 0, len(snap.aliases))}
+	view.CompiledAt = snap.compiledAt
+	view.PollIntervalSec = int(snap.global.pollInterval() / time.Second)
+	view.Pools = make([]PoolView, 0, len(snap.aliases))
 	if snap.hasWake {
 		wake := snap.nextWake
 		view.NextWake = &wake

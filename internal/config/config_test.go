@@ -99,3 +99,43 @@ func TestConstantTimeEqual(t *testing.T) {
 		})
 	}
 }
+
+func TestBearerToken(t *testing.T) {
+	cases := []struct {
+		header string
+		token  string
+		ok     bool
+	}{
+		{"Bearer secret", "secret", true},
+		{"bearer secret", "secret", true},
+		{"BEARER secret", "secret", true},
+		{"Bearer   padded  ", "padded", true},
+		{"Bearer a b", "a b", true},
+		{"Bearer ", "", false},
+		{"Bearer    ", "", false},
+		{"Bearer", "", false},
+		{"Bearersecret", "", false},
+		{"Basic secret", "", false},
+		{"secret", "", false},
+		{" Bearer secret", "", false},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.header, func(t *testing.T) {
+			token, ok := BearerToken(tc.header)
+			if token != tc.token || ok != tc.ok {
+				t.Errorf("BearerToken(%q) = %q, %v，期望 %q, %v", tc.header, token, ok, tc.token, tc.ok)
+			}
+		})
+	}
+}
+
+func TestBearerHeaderRoundTrips(t *testing.T) {
+	header := BearerHeader("sk-or-123")
+	if header != "Bearer sk-or-123" {
+		t.Errorf("BearerHeader = %q，期望 %q", header, "Bearer sk-or-123")
+	}
+	if token, ok := BearerToken(header); !ok || token != "sk-or-123" {
+		t.Errorf("BearerToken(BearerHeader(x)) = %q, %v", token, ok)
+	}
+}

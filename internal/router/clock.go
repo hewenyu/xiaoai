@@ -13,6 +13,8 @@ type Clock interface {
 
 type systemClock struct{}
 
+func SystemClock() Clock { return systemClock{} }
+
 func (systemClock) Now() time.Time { return time.Now() }
 
 func (systemClock) AfterFunc(d time.Duration, f func()) Timer { return time.AfterFunc(d, f) }

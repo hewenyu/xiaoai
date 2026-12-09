@@ -366,6 +366,73 @@ func TestStartPollsOnInterval(t *testing.T) {
 	}
 }
 
+func TestNextPollAtTracksThePollTimerAcrossRecompile(t *testing.T) {
+	h := newHarness(t, start, baseGlobal(), baseGroup("smart", ModelCandidate{modelA, 1}))
+	h.fetcher.set(modelA, flat("p100", "fp16", 100))
+	t0 := mustTime(start)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	expectLive := func(when string, compiledAt, nextPollAt time.Time) {
+		t.Helper()
+		view := h.router.LivePools(h.clock.Now())
+		if !view.CompiledAt.Equal(compiledAt) || !view.NextPollAt.Equal(nextPollAt) {
+			t.Errorf("%s：CompiledAt = %v，NextPollAt = %v，期望 %v 和 %v", when, view.CompiledAt, view.NextPollAt, compiledAt, nextPollAt)
+		}
+	}
+
+	if got := h.router.LivePools(h.clock.Now()).NextPollAt; !got.IsZero() {
+		t.Errorf("Start 之前 NextPollAt = %v，期望零值", got)
+	}
+	h.refresh()
+	if got := h.router.LivePools(h.clock.Now()).NextPollAt; !got.IsZero() {
+		t.Errorf("只调用 Refresh、没有 Start 时 NextPollAt = %v，期望零值", got)
+	}
+
+	if err := h.router.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	expectLive("T+0 启动", t0, t0.Add(time.Minute))
+
+	h.clock.Advance(t, 40*time.Second)
+	if err := h.router.Recompile(ctx); err != nil {
+		t.Fatalf("Recompile: %v", err)
+	}
+	expectLive("T+40s 重编译", t0.Add(40*time.Second), t0.Add(time.Minute))
+
+	fetched := h.fetcher.totalCalls()
+	h.clock.Advance(t, 20*time.Second)
+	if got := h.fetcher.totalCalls(); got != fetched+1 {
+		t.Fatalf("T+60s 时拉取了 %d 次，期望轮询触发 1 次", got-fetched)
+	}
+	expectLive("T+60s 轮询", t0.Add(time.Minute), t0.Add(2*time.Minute))
+
+	h.source.update(func(s *stubSource) { s.global.PollIntervalSec = 10 })
+	h.clock.Advance(t, time.Minute)
+	expectLive("间隔改成 10 秒后的下一轮", t0.Add(2*time.Minute), t0.Add(2*time.Minute+10*time.Second))
+
+	cancel()
+	if got := h.router.LivePools(h.clock.Now()).NextPollAt; !got.IsZero() {
+		t.Errorf("父 ctx 取消后 NextPollAt = %v，期望零值", got)
+	}
+}
+
+func TestCloseClearsNextPollAt(t *testing.T) {
+	h := newHarness(t, start, baseGlobal(), baseGroup("smart", ModelCandidate{modelA, 1}))
+	h.fetcher.set(modelA, flat("p100", "fp16", 100))
+	if err := h.router.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if got := h.router.LivePools(h.clock.Now()).NextPollAt; got.IsZero() {
+		t.Fatal("Start 之后 NextPollAt 是零值")
+	}
+
+	h.router.Close()
+
+	if got := h.router.LivePools(h.clock.Now()).NextPollAt; !got.IsZero() {
+		t.Errorf("Close 之后 NextPollAt = %v，期望零值", got)
+	}
+}
+
 func TestRefreshKeepsLastEndpointsWhenOneModelFails(t *testing.T) {
 	h := newHarness(t, start, baseGlobal(), baseGroup("smart", ModelCandidate{modelA, 1}, ModelCandidate{modelB, 1}))
 	h.fetcher.set(modelA, flat("a-old", "fp16", 100))

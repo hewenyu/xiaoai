@@ -347,12 +347,13 @@ export async function loadGroups(): Promise<Group[] | undefined> {
           if (!confirmedEnabled.has(group.id)) confirmedEnabled.set(group.id, group.enabled);
           continue;
         }
-        const active = pendingSeqs.get(group.id);
-        const cap = active ? Math.min(...active) - 1 : groupRevision(group.id);
-        if (!confirmedEnabled.has(group.id) || (confirmedSeq.get(group.id) ?? 0) <= cap) {
-          confirmedEnabled.set(group.id, group.enabled);
-          confirmedSeq.set(group.id, cap);
+        const confirmed = confirmedSeq.get(group.id) ?? 0;
+        let cap = groupRevision(group.id);
+        for (const seq of pendingSeqs.get(group.id) ?? []) {
+          if (seq > confirmed && seq - 1 < cap) cap = seq - 1;
         }
+        confirmedEnabled.set(group.id, group.enabled);
+        confirmedSeq.set(group.id, cap);
       }
       groups.set(
         loaded.map((group) => {

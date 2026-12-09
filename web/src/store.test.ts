@@ -810,6 +810,41 @@ describe("同一会话内的先后", () => {
     expect(allGroups()[0].enabled).toBe(true);
   });
 
+  test("被取代的启停仍在途时载入到服务器的新状态，之后的启停失败回到载入确认的位置", async () => {
+    await signIn();
+    const gets = backend.callsTo("GET", "/groups").length;
+    backend.delayNext("GET", "/groups", SLOW_MS, SERVER_ERROR);
+    const first = setGroupEnabled(1, false);
+    await untilCalled("GET", "/groups", gets + 1);
+    await setGroupEnabled(1, true);
+    backend.groups[0] = { ...backend.groups[0], enabled: false };
+    await loadGroups();
+    expect(allGroups()[0].enabled).toBe(false);
+    await first;
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    await setGroupEnabled(1, true);
+
+    expect(allGroups()[0].enabled).toBe(false);
+  });
+
+  test("两个修改在途、第三个已失败时载入的旧列表，不吞掉最早那次启停晚到的成功确认", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS * 2);
+    const toggling = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    backend.delayNext("POST", "/groups/1/block-provider", SLOW_MS * 3, SERVER_ERROR);
+    const blocking = blockProvider(1, "deepinfra/fp8");
+    await untilCalled("POST", "/groups/1/block-provider");
+    backend.delayNext("POST", "/groups/1/block-provider", 0, SERVER_ERROR);
+    await blockProvider(1, "deepinfra/fp8");
+    backend.delayNext("GET", "/groups", 0, staleGroups());
+    await loadGroups();
+    await Promise.all([toggling, blocking]);
+
+    expect(backend.groups[0].enabled).toBe(false);
+    expect(allGroups()[0].enabled).toBe(false);
+  });
+
   test("被取代的拉黑晚到成功时后发启停仍在途，开关不提前拨回", async () => {
     await signIn();
     backend.delayNext("POST", "/groups/1/block-provider", SLOW_MS);

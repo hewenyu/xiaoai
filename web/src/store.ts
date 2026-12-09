@@ -47,6 +47,8 @@ let groupsVersion = 0;
 let groupsLoaded = false;
 const groupSeq = new Map<number, number>();
 const confirmedEnabled = new Map<number, boolean>();
+const confirmedSeq = new Map<number, number>();
+const pendingSeq = new Map<number, number>();
 
 export const authState = () => auth();
 export const authError = () => authFailure();
@@ -94,6 +96,8 @@ function lock(reason: string | null) {
   groupsVersion += 1;
   groupsLoaded = false;
   confirmedEnabled.clear();
+  confirmedSeq.clear();
+  pendingSeq.clear();
   client = null;
   batch(() => {
     auth.set("locked");
@@ -150,6 +154,7 @@ function bumpGroup(id: number): number {
 function insertGroup(group: Group) {
   bumpGroup(group.id);
   confirmedEnabled.set(group.id, group.enabled);
+  confirmedSeq.set(group.id, groupRevision(group.id));
   groups.update((list) =>
     list.some((item) => item.id === group.id)
       ? list.map((item) => (item.id === group.id ? group : item))
@@ -170,6 +175,35 @@ function setLocalEnabled(id: number, enabled: boolean) {
 function rollbackEnabled(id: number) {
   const baseline = confirmedEnabled.get(id);
   if (baseline !== undefined) setLocalEnabled(id, baseline);
+}
+
+/**
+ * 写回服务器对第 `seq` 次修改的 `200` 响应。没被后来的修改取代时整体替换并返回 `true`；
+ * 被取代时只记下服务器确认的 `enabled`（不早于已记下的确认），后来的修改都已结束时把开关拨到这个位置。
+ */
+function applyUpdatedGroup(id: number, seq: number, updated: Group): boolean {
+  if (groupSeq.get(id) === seq) {
+    confirmedSeq.set(id, seq);
+    replaceExistingGroup(updated);
+    return true;
+  }
+  if (confirmedEnabled.has(id) && seq >= (confirmedSeq.get(id) ?? 0)) {
+    confirmedSeq.set(id, seq);
+    confirmedEnabled.set(id, updated.enabled);
+    if (!pendingSeq.has(id)) setLocalEnabled(id, updated.enabled);
+  }
+  return false;
+}
+
+/** 记下第 `seq` 次修改在途，`task` 结束时若它仍是最近一次修改就清掉。 */
+async function tracked<T>(id: number, seq: number, task: () => Promise<T>): Promise<T> {
+  const startedIn = session;
+  pendingSeq.set(id, seq);
+  try {
+    return await task();
+  } finally {
+    if (startedIn === session && pendingSeq.get(id) === seq) pendingSeq.delete(id);
+  }
 }
 
 function reportRefreshError(refreshError: string | undefined) {
@@ -272,13 +306,13 @@ export async function blockProvider(groupId: number, provider: string) {
   const startedIn = session;
   const seq = bumpGroup(groupId);
   try {
-    const updated = await request((api) => api.blockProvider(groupId, provider));
-    if (!updated || startedIn !== session || groupSeq.get(groupId) !== seq) return;
-    replaceExistingGroup(updated);
+    const updated = await tracked(groupId, seq, () => request((api) => api.blockProvider(groupId, provider)));
+    if (!updated || startedIn !== session || !applyUpdatedGroup(groupId, seq, updated)) return;
     reportRefreshError(updated.refresh_error);
   } catch (error) {
     if (startedIn !== session || groupSeq.get(groupId) !== seq) return;
     notice.set(`拉黑供应商失败：${messageOf(error)}`);
+    rollbackEnabled(groupId);
     return;
   }
   if (startedIn !== session) return;
@@ -298,7 +332,11 @@ export async function loadGroups(): Promise<Group[] | undefined> {
     if (groupsVersion === versionAtStart) {
       groupsLoaded = true;
       confirmedEnabled.clear();
-      for (const group of loaded) confirmedEnabled.set(group.id, group.enabled);
+      confirmedSeq.clear();
+      for (const group of loaded) {
+        confirmedEnabled.set(group.id, group.enabled);
+        confirmedSeq.set(group.id, groupRevision(group.id));
+      }
       groups.set(loaded);
     } else if (!groupsLoaded) return loadGroups();
     return loaded;
@@ -315,13 +353,14 @@ export async function setGroupEnabled(id: number, enabled: boolean) {
   const seq = bumpGroup(id);
   setLocalEnabled(id, enabled);
   try {
-    const latest = (await request((api) => api.listGroups()))?.find((item) => item.id === id);
-    if (!latest || startedIn !== session || groupSeq.get(id) !== seq) return;
-    confirmedEnabled.set(id, latest.enabled);
-    const updated = await request((api) => api.replaceGroup(id, { ...payloadOf(latest), enabled }));
-    if (!updated || startedIn !== session || groupSeq.get(id) !== seq) return;
-    replaceExistingGroup(updated);
-    reportRefreshError(updated.refresh_error);
+    await tracked(id, seq, async () => {
+      const latest = (await request((api) => api.listGroups()))?.find((item) => item.id === id);
+      if (!latest || startedIn !== session || groupSeq.get(id) !== seq) return;
+      if (seq > (confirmedSeq.get(id) ?? 0)) confirmedEnabled.set(id, latest.enabled);
+      const updated = await request((api) => api.replaceGroup(id, { ...payloadOf(latest), enabled }));
+      if (!updated || startedIn !== session || !applyUpdatedGroup(id, seq, updated)) return;
+      reportRefreshError(updated.refresh_error);
+    });
   } catch (error) {
     if (startedIn !== session || groupSeq.get(id) !== seq) return;
     notice.set(`${enabled ? "启用" : "停用"}路由组失败：${messageOf(error)}`);
@@ -342,12 +381,15 @@ export async function saveGroup(id: number | null, payload: GroupPayload): Promi
     return created;
   }
   const seq = bumpGroup(id);
-  const saved = await request((api) => api.replaceGroup(id, payload));
-  if (!saved || startedIn !== session) return undefined;
-  if (groupSeq.get(id) === seq) {
-    replaceExistingGroup(saved);
-    reportRefreshError(saved.refresh_error);
+  let saved: Group | undefined;
+  try {
+    saved = await tracked(id, seq, () => request((api) => api.replaceGroup(id, payload)));
+  } catch (error) {
+    if (startedIn === session && groupSeq.get(id) === seq) rollbackEnabled(id);
+    throw error;
   }
+  if (!saved || startedIn !== session) return undefined;
+  if (applyUpdatedGroup(id, seq, saved)) reportRefreshError(saved.refresh_error);
   void refreshDashboard();
   return saved;
 }
@@ -360,7 +402,7 @@ export async function deleteGroup(id: number) {
   const startedIn = session;
   const seq = bumpGroup(id);
   try {
-    const deleted = await request((api) => api.deleteGroup(id));
+    const deleted = await tracked(id, seq, () => request((api) => api.deleteGroup(id)));
     if (startedIn !== session) return;
     if (!deleted) {
       if (groupSeq.get(id) === seq) rollbackEnabled(id);
@@ -368,6 +410,8 @@ export async function deleteGroup(id: number) {
     }
     bumpGroup(id);
     confirmedEnabled.delete(id);
+    confirmedSeq.delete(id);
+    pendingSeq.delete(id);
     groups.update((list) => list.filter((item) => item.id !== id));
   } catch (error) {
     if (startedIn !== session || groupSeq.get(id) !== seq) return;

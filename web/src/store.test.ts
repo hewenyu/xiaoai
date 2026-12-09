@@ -464,6 +464,140 @@ describe("同一会话内的先后", () => {
     expect(currentNotice()).toBe("删除路由组失败：数据库写入失败");
   });
 
+  test("启停取最新记录期间拉黑失败，开关回到服务器确认的位置", async () => {
+    await signIn();
+    backend.delayNext("GET", "/groups", SLOW_MS);
+    const toggling = setGroupEnabled(1, false);
+    backend.delayNext("POST", "/groups/1/block-provider", 0, SERVER_ERROR);
+    await blockProvider(1, "deepinfra/fp8");
+    expect(allGroups()[0].enabled).toBe(true);
+    expect(currentNotice()).toBe("拉黑供应商失败：数据库写入失败");
+    await toggling;
+
+    expect(allGroups()[0].enabled).toBe(true);
+    expect(backend.groups[0].enabled).toBe(true);
+  });
+
+  test("启停取最新记录期间保存编辑失败，开关回到服务器确认的位置，错误抛给表单", async () => {
+    await signIn();
+    backend.delayNext("GET", "/groups", SLOW_MS);
+    const toggling = setGroupEnabled(1, false);
+    backend.delayNext("PUT", "/groups/1", 0, SERVER_ERROR);
+    let thrown: unknown = null;
+    try {
+      await saveGroup(1, { ...CHEAP_GROUP, max_discount_ratio: 0.8 });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown instanceof Error ? thrown.message : thrown).toBe("数据库写入失败");
+    expect(allGroups()[0].enabled).toBe(true);
+    await toggling;
+
+    expect(allGroups()[0].enabled).toBe(true);
+    expect(backend.groups[0].enabled).toBe(true);
+  });
+
+  test("后发的启停先失败、先发的启停晚到成功时，开关停在服务器落库的位置", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS);
+    const first = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    await setGroupEnabled(1, true);
+    expect(allGroups()[0].enabled).toBe(true);
+    await first;
+
+    expect(backend.groups[0].enabled).toBe(false);
+    expect(allGroups()[0].enabled).toBe(false);
+  });
+
+  test("先发的启停先成功、后发的启停晚到失败时，开关回到先发那次落库的位置", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS);
+    const first = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    backend.delayNext("GET", "/groups", SLOW_MS * 2, SERVER_ERROR);
+    const second = setGroupEnabled(1, true);
+    await first;
+    expect(allGroups()[0].enabled).toBe(true);
+    await second;
+
+    expect(backend.groups[0].enabled).toBe(false);
+    expect(allGroups()[0].enabled).toBe(false);
+  });
+
+  test("更早的成功响应晚到，不覆盖更晚一次成功确认的位置", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS * 2);
+    const first = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    backend.delayNext("PUT", "/groups/1", SLOW_MS / 10);
+    await setGroupEnabled(1, true);
+    await first;
+    expect(allGroups()[0].enabled).toBe(true);
+
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    await setGroupEnabled(1, false);
+    expect(backend.groups[0].enabled).toBe(true);
+    expect(allGroups()[0].enabled).toBe(true);
+  });
+
+  test("别处停用后本地启用失败，开关回到最新记录的位置", async () => {
+    await signIn();
+    backend.groups[0] = { ...backend.groups[0], enabled: false };
+    backend.delayNext("PUT", "/groups/1", 0, SERVER_ERROR);
+    await setGroupEnabled(1, true);
+
+    expect(allGroups()[0].enabled).toBe(false);
+    expect(currentNotice()).toBe("启用路由组失败：数据库写入失败");
+  });
+
+  test("新建的路由组启停失败，开关回到创建时的位置", async () => {
+    await signIn();
+    const created = await saveGroup(null, { ...CHEAP_GROUP, alias: "haiku-night", enabled: false });
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    await setGroupEnabled(created!.id, true);
+
+    expect(allGroups().find((group) => group.id === created!.id)?.enabled).toBe(false);
+  });
+
+  test("启停在途时删除回 deleted: false，开关回到服务器确认的位置", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS, SERVER_ERROR);
+    const toggling = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    backend.delayNext("DELETE", "/groups/1", 0, { status: 200, body: { deleted: false } });
+    await deleteGroup(1);
+    expect(allGroups()[0].enabled).toBe(true);
+    await toggling;
+
+    expect(aliases()).toEqual(["sonnet-cheap"]);
+    expect(allGroups()[0].enabled).toBe(true);
+  });
+
+  test("停用成功后再启用失败，开关回到停用后的位置", async () => {
+    await signIn();
+    await setGroupEnabled(1, false);
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    await setGroupEnabled(1, true);
+
+    expect(backend.groups[0].enabled).toBe(false);
+    expect(allGroups()[0].enabled).toBe(false);
+  });
+
+  test("启停在途时拉黑供应商，被取代的启停失败不出横幅", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS, SERVER_ERROR);
+    const toggling = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    await blockProvider(1, "deepinfra/fp8");
+    await toggling;
+
+    expect(allGroups()[0].blocked_providers).toContain("deepinfra/fp8");
+    expect(allGroups()[0].enabled).toBe(true);
+    expect(currentNotice()).toBeNull();
+  });
+
   test("登录后首次载入路由组途中拉黑供应商，列表重新载入而不留空", async () => {
     backend.delayNext("GET", "/groups", SLOW_MS);
     const signingIn = login(PASSWORD, API);

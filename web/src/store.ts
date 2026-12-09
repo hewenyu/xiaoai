@@ -48,7 +48,7 @@ let groupsLoaded = false;
 const groupSeq = new Map<number, number>();
 const confirmedEnabled = new Map<number, boolean>();
 const confirmedSeq = new Map<number, number>();
-const pendingSeq = new Map<number, number>();
+const pendingSeqs = new Map<number, Set<number>>();
 
 export const authState = () => auth();
 export const authError = () => authFailure();
@@ -97,7 +97,7 @@ function lock(reason: string | null) {
   groupsLoaded = false;
   confirmedEnabled.clear();
   confirmedSeq.clear();
-  pendingSeq.clear();
+  pendingSeqs.clear();
   client = null;
   batch(() => {
     auth.set("locked");
@@ -177,6 +177,8 @@ function rollbackEnabled(id: number) {
   if (baseline !== undefined) setLocalEnabled(id, baseline);
 }
 
+const hasLatestPending = (id: number) => pendingSeqs.get(id)?.has(groupRevision(id)) ?? false;
+
 function applyUpdatedGroup(id: number, seq: number, updated: Group): boolean {
   if (groupSeq.get(id) === seq) {
     replaceExistingGroup(updated);
@@ -187,7 +189,7 @@ function applyUpdatedGroup(id: number, seq: number, updated: Group): boolean {
     confirmedSeq.set(id, seq);
     confirmedEnabled.set(id, updated.enabled);
     groupsVersion += 1;
-    if (!pendingSeq.has(id)) {
+    if (!hasLatestPending(id)) {
       bumpGroup(id);
       setLocalEnabled(id, updated.enabled);
     }
@@ -197,11 +199,17 @@ function applyUpdatedGroup(id: number, seq: number, updated: Group): boolean {
 
 async function tracked<T>(id: number, seq: number, task: () => Promise<T>): Promise<T> {
   const startedIn = session;
-  pendingSeq.set(id, seq);
+  const active = pendingSeqs.get(id) ?? new Set<number>();
+  active.add(seq);
+  pendingSeqs.set(id, active);
   try {
     return await task();
   } finally {
-    if (startedIn === session && pendingSeq.get(id) === seq) pendingSeq.delete(id);
+    const current = pendingSeqs.get(id);
+    if (startedIn === session && current) {
+      current.delete(seq);
+      if (current.size === 0) pendingSeqs.delete(id);
+    }
   }
 }
 
@@ -335,14 +343,20 @@ export async function loadGroups(): Promise<Group[] | undefined> {
       for (const id of [...confirmedEnabled.keys()]) if (!loadedIds.has(id)) confirmedEnabled.delete(id);
       for (const id of [...confirmedSeq.keys()]) if (!loadedIds.has(id)) confirmedSeq.delete(id);
       for (const group of loaded) {
-        if (!pendingSeq.has(group.id)) {
+        if (hasLatestPending(group.id)) {
+          if (!confirmedEnabled.has(group.id)) confirmedEnabled.set(group.id, group.enabled);
+          continue;
+        }
+        const active = pendingSeqs.get(group.id);
+        const cap = active ? Math.min(...active) - 1 : groupRevision(group.id);
+        if (!confirmedEnabled.has(group.id) || (confirmedSeq.get(group.id) ?? 0) <= cap) {
           confirmedEnabled.set(group.id, group.enabled);
-          confirmedSeq.set(group.id, groupRevision(group.id));
-        } else if (!confirmedEnabled.has(group.id)) confirmedEnabled.set(group.id, group.enabled);
+          confirmedSeq.set(group.id, cap);
+        }
       }
       groups.set(
         loaded.map((group) => {
-          const local = pendingSeq.has(group.id) ? currentById.get(group.id) : undefined;
+          const local = hasLatestPending(group.id) ? currentById.get(group.id) : undefined;
           return local ? { ...group, enabled: local.enabled } : group;
         }),
       );
@@ -420,7 +434,7 @@ export async function deleteGroup(id: number) {
     bumpGroup(id);
     confirmedEnabled.delete(id);
     confirmedSeq.delete(id);
-    pendingSeq.delete(id);
+    pendingSeqs.delete(id);
     groups.update((list) => list.filter((item) => item.id !== id));
   } catch (error) {
     if (startedIn !== session || groupSeq.get(id) !== seq) return;

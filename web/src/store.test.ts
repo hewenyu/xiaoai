@@ -758,6 +758,58 @@ describe("同一会话内的先后", () => {
     expect(currentNotice()).toBe("停用路由组失败：数据库写入失败");
   });
 
+  test("后发启停先失败、载入的旧列表又先于先发启停返回时，先发启停晚到的成功确认仍生效", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS);
+    const first = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    await setGroupEnabled(1, true);
+    expect(allGroups()[0].enabled).toBe(true);
+    backend.delayNext("GET", "/groups", 0, staleGroups());
+    await loadGroups();
+    expect(allGroups()[0].enabled).toBe(true);
+    await first;
+
+    expect(backend.groups[0].enabled).toBe(false);
+    expect(allGroups()[0].enabled).toBe(false);
+  });
+
+  test("启停在途时拉黑先失败、载入的旧列表再返回，先发启停晚到的成功确认仍生效", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS * 3);
+    const toggling = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    backend.delayNext("POST", "/groups/1/block-provider", SLOW_MS, SERVER_ERROR);
+    const blocking = blockProvider(1, "deepinfra/fp8");
+    await untilCalled("POST", "/groups/1/block-provider");
+    backend.delayNext("GET", "/groups", SLOW_MS * 2, staleGroups());
+    await Promise.all([toggling, blocking, loadGroups()]);
+
+    expect(backend.groups[0].enabled).toBe(false);
+    expect(allGroups()[0].enabled).toBe(false);
+  });
+
+  test("更早的启停仍在途时载入的列表不把已确认的位置退回更早的序号", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS * 3);
+    const first = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    backend.delayNext("PUT", "/groups/1", SLOW_MS / 10);
+    await setGroupEnabled(1, true);
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    await setGroupEnabled(1, false);
+    expect(allGroups()[0].enabled).toBe(true);
+    await loadGroups();
+    await first;
+    expect(allGroups()[0].enabled).toBe(true);
+
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    await setGroupEnabled(1, false);
+    expect(backend.groups[0].enabled).toBe(true);
+    expect(allGroups()[0].enabled).toBe(true);
+  });
+
   test("被取代的拉黑晚到成功时后发启停仍在途，开关不提前拨回", async () => {
     await signIn();
     backend.delayNext("POST", "/groups/1/block-provider", SLOW_MS);

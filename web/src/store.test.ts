@@ -6,6 +6,7 @@ import {
   apiBaseFor,
   authError,
   authState,
+  blockProvider,
   currentNotice,
   currentSettings,
   deleteGroup,
@@ -343,5 +344,136 @@ describe("同一会话内的先后", () => {
 
     await toggling;
     expect(allGroups()).toEqual([]);
+  });
+
+  test("启停取最新记录和回滚都不再多发请求：开关回到服务器确认的位置", async () => {
+    await signIn();
+    const before = backend.callsTo("GET", "/groups").length;
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    await setGroupEnabled(1, false);
+
+    expect(allGroups()[0].enabled).toBe(true);
+    expect(currentNotice()?.startsWith("停用路由组失败：")).toBe(true);
+    expect(backend.callsTo("GET", "/groups")).toHaveLength(before + 1);
+  });
+
+  test("连续两次启停都失败时，开关回到服务器确认的位置", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS, SERVER_ERROR);
+    const first = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    const second = setGroupEnabled(1, true);
+    await Promise.all([first, second]);
+
+    expect(backend.groups[0].enabled).toBe(true);
+    expect(allGroups()[0].enabled).toBe(true);
+    expect(currentNotice()).toBe("启用路由组失败：数据库写入失败");
+  });
+
+  test("保存的 PUT 在途时启停了开关，晚到的保存结果不拨回开关", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS);
+    const saving = saveGroup(1, { ...CHEAP_GROUP, enabled: true });
+    await untilCalled("PUT", "/groups/1");
+    await setGroupEnabled(1, false);
+    expect(allGroups()[0].enabled).toBe(false);
+
+    expect((await saving)?.enabled).toBe(true);
+    expect(backend.groups[0].enabled).toBe(false);
+    expect(allGroups()[0].enabled).toBe(false);
+  });
+
+  test("拉黑在途时启停了开关，晚到的拉黑结果不拨回开关", async () => {
+    await signIn();
+    backend.delayNext("POST", "/groups/1/block-provider", SLOW_MS);
+    const blocking = blockProvider(1, "deepinfra/fp8");
+    await untilCalled("POST", "/groups/1/block-provider");
+    await setGroupEnabled(1, false);
+    await blocking;
+
+    expect(backend.groups[0].enabled).toBe(false);
+    expect(allGroups()[0].enabled).toBe(false);
+  });
+
+  test("删除在途时启停失败，不出启停失败横幅", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS, SERVER_ERROR);
+    backend.delayNext("DELETE", "/groups/1", SLOW_MS * 2);
+    const toggling = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    const deleting = deleteGroup(1);
+    await toggling;
+    expect(currentNotice()).toBeNull();
+
+    await deleting;
+    expect(allGroups()).toEqual([]);
+    expect(currentNotice()).toBeNull();
+  });
+
+  test("拉黑在途时删掉路由组，晚到的拉黑失败不出横幅", async () => {
+    await signIn();
+    backend.delayNext("POST", "/groups/1/block-provider", SLOW_MS, SERVER_ERROR);
+    const blocking = blockProvider(1, "deepinfra/fp8");
+    await untilCalled("POST", "/groups/1/block-provider");
+    await deleteGroup(1);
+    await blocking;
+
+    expect(allGroups()).toEqual([]);
+    expect(currentNotice()).toBeNull();
+  });
+
+  test("拉黑在途时启停失败，晚到的拉黑失败不覆盖启停失败横幅", async () => {
+    await signIn();
+    backend.delayNext("POST", "/groups/1/block-provider", SLOW_MS, { status: 500, body: { error: { message: "上游超时" } } });
+    const blocking = blockProvider(1, "deepinfra/fp8");
+    await untilCalled("POST", "/groups/1/block-provider");
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    await setGroupEnabled(1, false);
+    await blocking;
+
+    expect(allGroups()[0].enabled).toBe(true);
+    expect(currentNotice()).toBe("停用路由组失败：数据库写入失败");
+  });
+
+  test("先发的删除晚于后发的删除失败，不出横幅", async () => {
+    await signIn();
+    backend.delayNext("DELETE", "/groups/1", SLOW_MS, SERVER_ERROR);
+    const first = deleteGroup(1);
+    await untilCalled("DELETE", "/groups/1");
+    await deleteGroup(1);
+    expect(allGroups()).toEqual([]);
+    await first;
+
+    expect(allGroups()).toEqual([]);
+    expect(currentNotice()).toBeNull();
+  });
+
+  test("启停在途时删除失败，开关回到服务器确认的位置，横幅报删除失败", async () => {
+    await signIn();
+    backend.delayNext("PUT", "/groups/1", SLOW_MS, SERVER_ERROR);
+    const toggling = setGroupEnabled(1, false);
+    await untilCalled("PUT", "/groups/1");
+    backend.delayNext("DELETE", "/groups/1", 0, SERVER_ERROR);
+    await deleteGroup(1);
+    expect(allGroups()[0].enabled).toBe(true);
+    await toggling;
+
+    expect(allGroups()[0].enabled).toBe(true);
+    expect(currentNotice()).toBe("删除路由组失败：数据库写入失败");
+  });
+
+  test("登录后首次载入路由组途中拉黑供应商，列表重新载入而不留空", async () => {
+    backend.delayNext("GET", "/groups", SLOW_MS);
+    const signingIn = login(PASSWORD, API);
+    await untilCalled("GET", "/groups");
+    await blockProvider(1, "deepinfra/fp8");
+    expect(allGroups()).toEqual([]);
+    await signingIn;
+
+    expect(aliases()).toEqual(["sonnet-cheap"]);
+    expect(allGroups()[0].blocked_providers).toContain("deepinfra/fp8");
+    expect(backend.callsTo("GET", "/groups")).toHaveLength(2);
   });
 });

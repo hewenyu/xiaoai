@@ -424,6 +424,38 @@ test("保存在途时取消再新建，晚到的保存结果不关新建抽屉",
   expect(app.enabled("role:button[保存路由组]")).toBe(true);
 });
 
+test("保存在途时取消再新建，被取消的保存失败不报到新建抽屉，也不提前结束新建的保存", async () => {
+  const backend = seededBackend();
+  const app = await openConsole(backend);
+  await signIn(app);
+  await openSection(app, "路由组规则", "groups-page");
+  await app.press("label:编辑 sonnet-cheap");
+  await app.waitFor("编辑路由组 sonnet-cheap");
+  backend.delayNext("PUT", "/groups/1", 2000, { status: 500, body: { error: { code: "internal", message: "数据库写入失败" } } });
+  await app.press("role:button[保存路由组]");
+  await app.press("role:button[取消]");
+  await app.waitFor("编辑路由组 sonnet-cheap", { state: "gone" });
+  await app.press("role:button[新建路由组…]");
+  await app.waitFor("text:新建路由组");
+  await app.type("label:别名 alias", "haiku-night");
+  await app.type("label:输入基准价 baseline_prompt_1m", "1");
+  await app.type("label:输出基准价 baseline_completion_1m", "5");
+  await app.type("label:模型 1", "deepseek/deepseek-chat");
+  backend.delayNext("POST", "/groups", 6000);
+  await app.press("role:button[保存路由组]");
+  expect(app.enabled("role:button[保存路由组]")).toBe(false);
+
+  await app.wait(3000);
+  expect(backend.callsTo("PUT", "/groups/1")).toHaveLength(1);
+  expect(backend.callsTo("POST", "/groups")).toHaveLength(1);
+  expect(app.texts().some((text) => text.startsWith("保存失败"))).toBe(false);
+  expect(app.shows("text:新建路由组")).toBe(true);
+  expect(app.enabled("role:button[保存路由组]")).toBe(false);
+
+  await app.waitFor("text:新建路由组", { state: "gone" });
+  expect(backend.groups.map((group) => group.alias)).toEqual(["sonnet-cheap", "haiku-night"]);
+});
+
 test("新建路由组：填错不提交；UTC+8 的 06:00–10:00 拆成两个 UTC 子窗口 POST", async () => {
   const backend = seededBackend();
   const app = await openConsole(backend);

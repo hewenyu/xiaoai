@@ -17,17 +17,28 @@
       "paths": ["internal/**"],
       "exclude": ["**/*_test.go"],
       "docs": ["docs/architecture.md"],
-      "read": [".agents/notes/proposed/architecture/2026-12-08-nsh-web-embed-and-admin-api-contracts.md"]
+      "read": [".agents/notes/implemented/architecture/2026-12-08-nsh-web-embed-and-admin-api-contracts.md"]
+    },
+    {
+      "id": "admin-console",
+      "paths": ["web/**"],
+      "exclude": ["web/.nsh/**", "web/**/*.test.ts", "web/**/*.test.tsx", "web/testing/**"],
+      "docs": ["docs/admin-console.md", "web/DESIGN.md", "docs/architecture.md"],
+      "read": [
+        ".agents/notes/implemented/architecture/2026-12-08-nsh-web-embed-and-admin-api-contracts.md",
+        ".agents/skills/nsh/SKILL.md",
+        ".agents/skills/nsh-design-guides/SKILL.md"
+      ]
     },
     {
       "id": "proxy-and-admin",
       "paths": ["internal/proxy/**", "internal/admin/**"],
       "exclude": ["**/*_test.go"],
-      "docs": ["docs/proxy-and-admin.md", "docs/architecture.md"],
+      "docs": ["docs/proxy-and-admin.md", "docs/architecture.md", "docs/admin-console.md"],
       "read": [
         ".agents/notes/implemented/architecture/2026-12-08-sse-frame-preread-failover-and-4xx-isolation.md",
         ".agents/notes/implemented/architecture/2026-12-08-pricing-overrides-and-water-filling-max-price.md",
-        ".agents/notes/proposed/architecture/2026-12-08-nsh-web-embed-and-admin-api-contracts.md"
+        ".agents/notes/implemented/architecture/2026-12-08-nsh-web-embed-and-admin-api-contracts.md"
       ]
     },
     {

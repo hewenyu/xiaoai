@@ -9,7 +9,7 @@
 !.claude/skills/
 /node_modules/
 /web/.nsh/
-/internal/webui/dist/admin/*
-!/internal/webui/dist/admin/index.html
+/internal/webui/dist/*
+!/internal/webui/dist/.gitkeep
 /.env
 /.env.*

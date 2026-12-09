@@ -11,15 +11,14 @@
 | 已有的模块、路由、构建契约、环境变量、门禁 | [docs/architecture.md](docs/architecture.md) |
 | 改配置解析、存储、定价或选路 | [docs/pricing-and-routing.md](docs/pricing-and-routing.md)，理由在[存储与选路](.agents/notes/implemented/architecture/2026-12-08-two-tier-cluster-anchor-routing-and-sqlite-dsn.md)和[分时定价与三行注水 `max_price`](.agents/notes/implemented/architecture/2026-12-08-pricing-overrides-and-water-filling-max-price.md) 两篇决策记录 |
 | 改代理或管理 API | [docs/proxy-and-admin.md](docs/proxy-and-admin.md)，理由在 [SSE 整帧预读升舱与非 200 四级分类](.agents/notes/implemented/architecture/2026-12-08-sse-frame-preread-failover-and-4xx-isolation.md) |
+| 改管理台前端（`web/`）或它的内嵌托管 | [docs/admin-console.md](docs/admin-console.md)、[web/DESIGN.md](web/DESIGN.md)，理由在 [nsh 产物内嵌与管理 API 契约](.agents/notes/implemented/architecture/2026-12-08-nsh-web-embed-and-admin-api-contracts.md) |
 | 写文档 | [docs/AGENTS.md](docs/AGENTS.md) |
 | 为什么这样设计、否决过什么 | [.agents/notes/](.agents/notes/README.md) |
 | 审计标准（也是写代码的标准） | [.kiln/agent/review.md](.kiln/agent/review.md) |
-| 写管理台前端（`longbridge/nsh`） | `.agents/skills/nsh/SKILL.md`、`.agents/skills/nsh-design-guides/SKILL.md` |
+| nsh 的写法和设计规则 | `.agents/skills/nsh/SKILL.md`、`.agents/skills/nsh-design-guides/SKILL.md`；元素和属性以 `web/.nsh/types` 为准 |
 | 进行中的工作 | `gh issue list` |
 
-尚未实现的模块，设计在 `.agents/notes/proposed/architecture/`。实现时逐条对照，交付后迁入 `implemented/` 并把行为写进 `docs/`：
-
-- 管理台前端（`web/`、`make web`、本地时区时间窗的拆分）：[nsh 产物内嵌与管理 API 契约](.agents/notes/proposed/architecture/2026-12-08-nsh-web-embed-and-admin-api-contracts.md)
+四篇架构决策记录都在 `.agents/notes/implemented/architecture/`。新模块的设计先写进 `.agents/notes/proposed/architecture/`，实现时逐条对照，交付后迁入 `implemented/` 并把行为写进 `docs/`。
 
 ## 2. 架构红线
 
@@ -37,11 +36,13 @@
 ## 3. 常用命令
 
 ```sh
+make web         # 需要 nsh：把 web/ 打包进 internal/webui/dist/admin/
 make build       # CGO_ENABLED=0，产物 dist/local/or-arbiter
-make test        # go vet + go test -race
-make lint        # go mod tidy -diff + go vet + make lint-docs
+make test        # go vet + go test -race + make test-web
+make lint        # make lint-docs + go mod tidy -diff + go vet + make lint-web
 make lint-docs   # 字数预算、决策记录格式、链接、文档归属、Ratchet 门禁
 go test -race -run '<测试名>' ./<包>/
+cd web && nsh test <文件>.test.tsx --filter '<测试名>'
 ```
 
 ## 4. 四层文档归属

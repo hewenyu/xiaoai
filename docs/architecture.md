@@ -8,6 +8,7 @@
 |---|---|
 | `cmd/or-arbiter` | 进程入口：读环境变量、装配路由、监听、优雅关停 |
 | `internal/webui` | 托管内嵌的管理台静态文件 |
+| `web/` | 管理台前端（`longbridge/nsh` 的 TSX 应用），`make web` 把它打包进 `internal/webui/dist/admin/` |
 | `internal/config` | 解析环境变量；密钥的定长摘要常量时间比较；解析和拼出 `Authorization: Bearer` 头 |
 | `internal/store` | SQLite 持久化：设置项和路由组 |
 | `internal/openrouter` | `/endpoints` 客户端、分时价格求值、`max_price` 计算 |
@@ -15,7 +16,7 @@
 | `internal/proxy` | `/v1/messages`、`/v1/responses` 的同构透传、SSE 预读与升舱、`/v1/models` |
 | `internal/admin` | 管理 API `/admin/api/*` |
 
-`config`、`store`、`openrouter`、`router` 的契约在 [pricing-and-routing.md](pricing-and-routing.md)，`proxy`、`admin` 的在 [proxy-and-admin.md](proxy-and-admin.md)。`internal/proxy` 不导入 `internal/store`。
+`config`、`store`、`openrouter`、`router` 的契约在 [pricing-and-routing.md](pricing-and-routing.md)，`proxy`、`admin` 的在 [proxy-and-admin.md](proxy-and-admin.md)，`web/` 的在 [admin-console.md](admin-console.md)。`internal/proxy` 不导入 `internal/store`。
 
 `go.mod` 的模块路径是 `github.com/hewenyu/xiaoai`。直接依赖只有纯 Go 的 SQLite 驱动 `modernc.org/sqlite`，`CGO_ENABLED=0` 下可以构建。
 
@@ -31,9 +32,14 @@
 
 ### `internal/webui`
 
-`//go:embed all:dist/admin` 把 `internal/webui/dist/admin/` 内嵌进二进制。这个目录在仓库里只有占位页 `index.html`，`.gitignore` 忽略其中的其他文件。
+两个 `go:embed` 把文件内嵌进二进制：
 
-- `Handler()` 返回托管内嵌目录的处理器。
+- `//go:embed all:dist`：`internal/webui/dist/`。仓库只跟踪空文件 `dist/.gitkeep`，`.gitignore` 忽略其中的其他内容；`make web` 把管理台写进 `dist/admin/`。
+- `//go:embed placeholder/index.html`：占位页。
+
+函数：
+
+- `Handler()` 返回托管管理台的处理器：内嵌的 `dist/admin/index.html` 存在时托管 `dist/admin/`，否则托管占位页（`builtOrPlaceholder`）。
 - `HandlerFS(fsys fs.FS)` 行为相同，静态文件取自 `fsys`，测试用它注入虚拟文件。
 
 处理器的行为：
@@ -70,9 +76,10 @@
 
 - Go 版本由 `go.mod` 的 `go 1.27.3` 声明。
 - `make build` 以 `CGO_ENABLED=0` 和 `-trimpath -ldflags "-s -w"` 构建，产物是 `dist/local/or-arbiter`。`VERSION` 经 `-X main.version` 写入二进制，默认 `dev`，启动日志打印它。
-- `make test` 运行 `go vet ./...` 和 `go test -race ./...`。`go test -race` 在 Linux 上要求 cgo，`Makefile` 在 Linux 上给这条命令设 `CGO_ENABLED=1`，在 macOS 上设 `CGO_ENABLED=0`。
-- `make lint` 运行 `make lint-docs`、`go mod tidy -diff` 和 `go vet ./...`。
-- `make clean` 删除 `dist/`。
+- `make web` 需要 `nsh`（`NSH` 变量指定命令，默认 `nsh`；CI 用 0.6.1）。它删除 `internal/webui/dist/admin/`，在 `web/` 下运行 `nsh check` 和 `nsh package --target web --name admin -o ../internal/webui/dist`，再删除产物里的 `*.gz`、`*.br`。不运行它时 `make build` 的二进制托管占位页；`make web build` 的二进制托管管理台。
+- `make test` 运行 `go vet ./...`、`go test -race ./...` 和 `make test-web`（`cd web && nsh test`）。`go test -race` 在 Linux 上要求 cgo，`Makefile` 在 Linux 上给这条命令设 `CGO_ENABLED=1`，在 macOS 上设 `CGO_ENABLED=0`。
+- `make lint` 运行 `make lint-docs`、`go mod tidy -diff`、`go vet ./...` 和 `make lint-web`（`cd web && nsh check`）。
+- `make clean` 删除 `dist/`、`internal/webui/dist/admin/` 和 `web/.nsh/out/`。
 
 ## 治理门禁
 
@@ -98,15 +105,18 @@
 
 ## CI
 
-`.kiln/workflows/ci.yml` 在推送到 `master`、PR 和手动触发时运行，三个 job 都在 `linux/arm64` 的容器里执行，镜像固定 digest：
+`.kiln/workflows/ci.yml` 在推送到 `master`、PR 和手动触发时运行，四个 job 都在 `linux/arm64` 的容器里执行，镜像固定 digest：
 
 | job | 镜像 | 命令 |
 |---|---|---|
 | `governance` | Node | `make lint-docs` |
 | `test` | Go | `go mod tidy -diff`、`go vet ./...`、`CGO_ENABLED=1 go test -race ./...` |
-| `build` | Go | `make build VERSION=<commit sha>`、`sha256sum dist/local/or-arbiter`，输出 `dist/local/` |
+| `web` | Go | 下载 `env` 里固定版本的 nsh 发行包并校验 SHA-256，`make lint-web test-web web`，输出 `internal/webui/dist/admin/` |
+| `build` | Go | 取 `web` 的输出放到 `internal/webui/dist/admin/`，`make build VERSION=<commit sha>`、`sha256sum dist/local/or-arbiter`，输出 `dist/local/` |
 
-`.kiln/merge.yml` 规定 squash 合并，要求 `ci/governance`、`ci/test`、`ci/build`、`ai-review` 都通过，通过后自动加入合并队列。
+`web` job 的输入只有 `Makefile` 和 `web/`。`test` job 不依赖 `web`，它的 Go 测试对着占位页运行。
+
+`.kiln/merge.yml` 规定 squash 合并，要求 `ci/governance`、`ci/test`、`ci/web`、`ci/build`、`ai-review` 都通过，通过后自动加入合并队列。
 
 `.kiln/agent/config.yml` 配置 AI 审计：Agent 是 Codex，说明在 `.kiln/agent/review.md`，由 PR 和手动触发。审计用的 Go、Node 版本锁在 `.kiln/runtimes.lock`，由 `kiln runtime lock` 根据 `go.mod` 和 `.node-version` 生成。
 

@@ -8,12 +8,17 @@ import (
 	"strings"
 )
 
-//go:embed all:dist/admin
+//go:embed all:dist
 var embedded embed.FS
 
+//go:embed placeholder/index.html
+var placeholder embed.FS
+
 const (
-	embedRoot = "dist/admin"
-	mountPath = "/admin"
+	builtRoot       = "dist/admin"
+	placeholderRoot = "placeholder"
+	indexFile       = "index.html"
+	mountPath       = "/admin"
 
 	contentSecurityPolicy = "default-src 'self'; " +
 		"script-src 'self' 'wasm-unsafe-eval'; " +
@@ -25,11 +30,20 @@ const (
 
 // Handler 返回托管内嵌管理后台的处理器，挂载在 /admin 与 /admin/ 下。
 func Handler() http.Handler {
-	admin, err := fs.Sub(embedded, embedRoot)
+	return HandlerFS(builtOrPlaceholder(embedded))
+}
+
+func builtOrPlaceholder(dist fs.FS) fs.FS {
+	if built, err := fs.Sub(dist, builtRoot); err == nil {
+		if _, err := fs.Stat(built, indexFile); err == nil {
+			return built
+		}
+	}
+	fallback, err := fs.Sub(placeholder, placeholderRoot)
 	if err != nil {
 		panic(err)
 	}
-	return HandlerFS(admin)
+	return fallback
 }
 
 // HandlerFS 与 Handler 相同，静态文件取自 fsys。

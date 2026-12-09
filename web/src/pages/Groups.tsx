@@ -44,8 +44,10 @@ export function Groups() {
   const submitted = signal(false);
   const saving = signal(false);
   const saveError = signal<string | null>(null);
+  let editTicket = 0;
 
   const openEditor = (id: number | null, next: GroupForm) => {
+    editTicket += 1;
     editingId.set(id);
     editingAlias.set(next.alias);
     form.set(next);
@@ -57,8 +59,14 @@ export function Groups() {
   const create = () => openEditor(null, emptyForm(localZoneOffset()));
 
   const edit = async (id: number) => {
+    const ticket = ++editTicket;
     const latest = (await loadGroups())?.find((group) => group.id === id);
-    if (latest) openEditor(id, formOf(latest, localZoneOffset()));
+    if (ticket === editTicket && latest) openEditor(id, formOf(latest, localZoneOffset()));
+  };
+
+  const setEditorOpen = (open: boolean) => {
+    editTicket += 1;
+    editorOpen.set(open);
   };
 
   const errors = () => (submitted() ? validateForm(form()) : {});
@@ -175,7 +183,7 @@ export function Groups() {
       </Card>
       <GroupEditor
         open={editorOpen()}
-        onOpenChange={editorOpen.set}
+        onOpenChange={setEditorOpen}
         title={editingId() === null ? "新建路由组" : `编辑路由组 ${editingAlias()}`}
         form={form()}
         onChange={(next) => {

@@ -1,6 +1,15 @@
 import { describe, expect, test } from "nsh/test";
 import type { Group } from "../api/types";
-import { emptyForm, formOf, newModelRow, payloadOfForm, rezone, utcWindowsOf, validateForm } from "./groupForm";
+import {
+  emptyForm,
+  formOf,
+  newModelRow,
+  payloadOfForm,
+  QUANTIZATIONS,
+  rezone,
+  utcWindowsOf,
+  validateForm,
+} from "./groupForm";
 
 const UTC_PLUS_8 = 480;
 
@@ -171,4 +180,9 @@ describe("路由组表单", () => {
     expect(errors.alias).toBe("别名不超过 128 字节。");
     expect(errors.cooldownSec).toBe("填 0 到 86400 之间的整数。");
   });
+});
+
+test("量化选项包含 OpenRouter 的 nvfp4 和 mxfp4", () => {
+  expect(QUANTIZATIONS).toContain("nvfp4");
+  expect(QUANTIZATIONS).toContain("mxfp4");
 });

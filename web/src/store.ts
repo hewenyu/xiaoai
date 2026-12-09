@@ -43,6 +43,8 @@ const notice = signal<string | null>(null);
 let client: ApiClient | null = null;
 let session = 0;
 let dashboardLoad = 0;
+let groupsVersion = 0;
+const toggleSeq = new Map<number, number>();
 
 export const authState = () => auth();
 export const authError = () => authFailure();
@@ -84,6 +86,8 @@ export function secondsUntilNextPoll(): number | null {
 
 function lock(reason: string | null) {
   session += 1;
+  groupsVersion += 1;
+  toggleSeq.clear();
   client = null;
   batch(() => {
     auth.set("locked");
@@ -131,6 +135,7 @@ async function reportFailure<T>(action: string, task: () => Promise<T>): Promise
 }
 
 function putGroup(group: Group) {
+  groupsVersion += 1;
   groups.update((list) =>
     list.some((item) => item.id === group.id)
       ? list.map((item) => (item.id === group.id ? group : item))
@@ -194,9 +199,11 @@ export function logout() {
   lock(null);
 }
 
+/** 只有最后一次发起的载入能写看板或报错；被更新的快照取代的旧载入失败时不出横幅。 */
 export async function refreshDashboard() {
   const load = ++dashboardLoad;
-  await reportFailure("载入看板", async () => {
+  const startedIn = session;
+  try {
     const loaded = await request((api) => Promise.all([api.livePools(), api.listLogs()]));
     if (!loaded || load !== dashboardLoad) return;
     batch(() => {
@@ -205,7 +212,9 @@ export async function refreshDashboard() {
       now.set(Date.now());
       logs.set(loaded[1]);
     });
-  });
+  } catch (error) {
+    if (load === dashboardLoad && startedIn === session) notice.set(`载入看板失败：${messageOf(error)}`);
+  }
 }
 
 /** `POST /refresh` 重新拉取 OpenRouter 端点，然后重新载入看板。 */
@@ -242,30 +251,37 @@ export async function blockProvider(groupId: number, provider: string) {
   await refreshDashboard();
 }
 
+/** 载入期间本会话改过路由组（新建、修改、删除、启停）时，返回的旧列表不写回，只交给调用方。 */
 export async function loadGroups(): Promise<Group[] | undefined> {
   return reportFailure("载入路由组", async () => {
+    const versionAtStart = groupsVersion;
     const loaded = await request((api) => api.listGroups());
-    if (loaded) groups.set(loaded);
+    if (loaded && groupsVersion === versionAtStart) groups.set(loaded);
     return loaded;
   });
 }
 
 /**
  * 启停一个路由组。先把开关拨到新位置，再取最新的完整记录，只改 `enabled` 后整体 `PUT`；
- * 失败时列表回到服务器的状态。
+ * 失败时列表回到服务器的状态。同一路由组连按时只有最后一次的结果和报错生效。
  */
 export async function setGroupEnabled(id: number, enabled: boolean) {
   const startedIn = session;
+  const seq = (toggleSeq.get(id) ?? 0) + 1;
+  toggleSeq.set(id, seq);
+  groupsVersion += 1;
   groups.update((list) => list.map((item) => (item.id === id ? { ...item, enabled } : item)));
   try {
     const latest = (await request((api) => api.listGroups()))?.find((item) => item.id === id);
+    if (toggleSeq.get(id) !== seq) return;
     if (!latest || startedIn !== session) return;
     const updated = await request((api) => api.replaceGroup(id, { ...payloadOf(latest), enabled }));
+    if (toggleSeq.get(id) !== seq) return;
     if (!updated || startedIn !== session) return;
     putGroup(updated);
     reportRefreshError(updated.refresh_error);
   } catch (error) {
-    if (startedIn !== session) return;
+    if (toggleSeq.get(id) !== seq || startedIn !== session) return;
     notice.set(`${enabled ? "启用" : "停用"}路由组失败：${messageOf(error)}`);
     await loadGroups();
   }
@@ -287,6 +303,7 @@ export async function deleteGroup(id: number) {
   const startedIn = session;
   const deleted = await reportFailure("删除路由组", () => request((api) => api.deleteGroup(id)));
   if (!deleted || startedIn !== session) return;
+  groupsVersion += 1;
   groups.update((list) => list.filter((item) => item.id !== id));
   await refreshDashboard();
 }

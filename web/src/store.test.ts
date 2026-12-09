@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, test } from "nsh/test";
+import { afterAll, beforeEach, describe, expect, test } from "nsh/test";
 import { API, type FakeBackend, PASSWORD } from "../testing/fakeBackend";
-import { seededBackend } from "../testing/fixtures";
+import { CHEAP_GROUP, seededBackend } from "../testing/fixtures";
 import {
   allGroups,
   apiBaseFor,
@@ -11,13 +11,19 @@ import {
   deleteGroup,
   forceRefresh,
   livePools,
+  loadGroups,
   login,
   logout,
   refreshDashboard,
   requestLogs,
+  saveGroup,
+  setGroupEnabled,
 } from "./store";
 
 const LOCAL = "http://127.0.0.1:8090/admin/api";
+const SLOW_MS = 100;
+const SERVER_ERROR = { status: 500, body: { error: { code: "internal", message: "数据库写入失败" } } };
+const originalFetch = globalThis.fetch;
 
 let backend: FakeBackend;
 
@@ -54,6 +60,13 @@ beforeEach(() => {
   connect(backend);
 });
 
+afterAll(() => {
+  logout();
+  globalThis.fetch = originalFetch;
+});
+
+const aliases = () => allGroups().map((group) => group.alias);
+
 describe("管理 API 地址", () => {
   test("挂在 /admin 下的 http(s) 页面取同源的 /admin/api", () => {
     expect(apiBaseFor("https://arbiter.example.com/admin/")).toBe("https://arbiter.example.com/admin/api");
@@ -63,6 +76,7 @@ describe("管理 API 地址", () => {
   test("其他页面地址取本机联调地址", () => {
     expect(apiBaseFor("http://localhost:5173/")).toBe(LOCAL);
     expect(apiBaseFor("file:///app/index.html")).toBe(LOCAL);
+    expect(apiBaseFor("file:///admin/index.html")).toBe(LOCAL);
     expect(apiBaseFor("")).toBe(LOCAL);
     expect(apiBaseFor(null)).toBe(LOCAL);
     expect(apiBaseFor(undefined)).toBe(LOCAL);
@@ -116,5 +130,96 @@ describe("会话", () => {
     backend.delayNext("DELETE", "/groups/1", 0, { status: 200, body: { deleted: false } });
     await deleteGroup(1);
     expect(allGroups().map((group) => group.alias)).toEqual(["sonnet-cheap"]);
+  });
+});
+
+describe("跨会话", () => {
+  test("上一个会话晚到的路由组列表不写进新会话", async () => {
+    await signIn();
+    backend.delayNext("GET", "/groups", SLOW_MS, { status: 200, body: { groups: [] } });
+    const pending = loadGroups();
+    logout();
+    await signIn();
+
+    await pending;
+    expect(aliases()).toEqual(["sonnet-cheap"]);
+  });
+
+  test("上一个会话晚到的刷新结果不在新会话报路由表错误", async () => {
+    await signIn();
+    backend.delayNext("POST", "/refresh", SLOW_MS, { status: 200, body: { refresh_error: "旧会话的错误" } });
+    const pending = forceRefresh();
+    logout();
+    await signIn();
+
+    await pending;
+    expect(currentNotice()).toBeNull();
+  });
+
+  test("上一个会话晚到的 401 不把新会话退回锁屏", async () => {
+    await signIn();
+    backend.delayNext("GET", "/groups", SLOW_MS, { status: 401, body: { error: { code: "unauthorized", message: "未授权" } } });
+    const pending = loadGroups();
+    logout();
+    await signIn();
+
+    await pending;
+    expect(authState()).toBe("ready");
+    expect(authError()).toBeNull();
+  });
+
+  test("退出登录清掉横幅，未登录时的调用不写横幅", async () => {
+    await signIn();
+    backend.delayNext("GET", "/groups", 0, SERVER_ERROR);
+    await loadGroups();
+    expect(currentNotice()).toBe("载入路由组失败：数据库写入失败");
+
+    logout();
+    expect(currentNotice()).toBeNull();
+    await refreshDashboard();
+    expect(currentNotice()).toBeNull();
+  });
+});
+
+describe("同一会话内的先后", () => {
+  test("强制刷新在途时再调一次不重复发 /refresh", async () => {
+    await signIn();
+    backend.delayNext("POST", "/refresh", SLOW_MS);
+    await Promise.all([forceRefresh(), forceRefresh()]);
+    expect(backend.callsTo("POST", "/refresh")).toHaveLength(1);
+  });
+
+  test("连按启停开关时以最后一次为准", async () => {
+    await signIn();
+    backend.delayNext("GET", "/groups", SLOW_MS);
+    const first = setGroupEnabled(1, false);
+    const second = setGroupEnabled(1, true);
+    await Promise.all([first, second]);
+
+    expect(backend.groups[0].enabled).toBe(true);
+    expect(allGroups()[0].enabled).toBe(true);
+    expect(currentNotice()).toBeNull();
+  });
+
+  test("载入路由组途中新建的路由组不被晚到的旧列表抹掉", async () => {
+    await signIn();
+    backend.delayNext("GET", "/groups", SLOW_MS, { status: 200, body: { groups: [...backend.groups] } });
+    const pending = loadGroups();
+    const created = await saveGroup(null, { ...CHEAP_GROUP, alias: "haiku-night" });
+    expect(created?.alias).toBe("haiku-night");
+
+    expect((await pending)?.map((group) => group.alias)).toEqual(["sonnet-cheap"]);
+    expect(aliases()).toEqual(["sonnet-cheap", "haiku-night"]);
+  });
+
+  test("被新快照取代的看板载入失败不出横幅", async () => {
+    await signIn();
+    backend.delayNext("GET", "/pools/live", SLOW_MS, SERVER_ERROR);
+    const stale = refreshDashboard();
+    const fresh = refreshDashboard();
+    await Promise.all([stale, fresh]);
+
+    expect(livePools()?.pools).toHaveLength(1);
+    expect(currentNotice()).toBeNull();
   });
 });

@@ -369,6 +369,23 @@ test("编辑路由组：红线价格随输入更新，保存的 PUT 请求体不
   ]);
 });
 
+test("点了编辑、在路由组返回前又点新建时，晚到的路由组不改新建抽屉", async () => {
+  const backend = seededBackend();
+  const app = await openConsole(backend);
+  await signIn(app);
+  await openSection(app, "路由组规则", "groups-page");
+  backend.delayNext("GET", "/groups", 2000);
+  await app.press("label:编辑 sonnet-cheap");
+  await app.press("role:button[新建路由组…]");
+  await app.waitFor("text:新建路由组");
+
+  await app.wait(3000);
+  expect(backend.callsTo("GET", "/groups")).toHaveLength(2);
+  expect(app.shows("text:新建路由组")).toBe(true);
+  expect(app.shows("编辑路由组 sonnet-cheap")).toBe(false);
+  expect(app.value("label:别名 alias")).toBe("");
+});
+
 test("新建路由组：填错不提交；UTC+8 的 06:00–10:00 拆成两个 UTC 子窗口 POST", async () => {
   const backend = seededBackend();
   const app = await openConsole(backend);
